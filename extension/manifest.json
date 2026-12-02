@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "PyDM Browser Connector",
+  "version": "0.1.0",
+  "description": "Capture browser downloads and streaming media (HLS/DASH) into PyDM.",
+  "permissions": [
+    "downloads",
+    "cookies",
+    "storage",
+    "tabs",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "PyDM Connector"
+  }
+}

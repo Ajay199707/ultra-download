@@ -1,0 +1,22 @@
+[project]
+name = "pydm"
+version = "0.1.0"
+description = "A multi-connection segmented download manager in Python (Phase 1 MVP)"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "rich>=13.7.0",
+    "aiohttp>=3.9.0",
+    "customtkinter>=5.2.0",
+]
+
+[project.scripts]
+pydm = "pydm.cli:main"
+pydm-gui = "pydm.gui:main"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

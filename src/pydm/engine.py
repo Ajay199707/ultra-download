@@ -1,0 +1,390 @@
+"""Core async multi-connection segmented HTTP download engine."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from pathlib import Path
+from typing import Callable, Optional
+from urllib.parse import unquote, urlparse
+
+import httpx
+
+from .models import DownloadConfig, DownloadResult, ProbeResult, Segment
+from .ratelimit import TokenBucketLimiter
+from .state import DownloadState, load_state, save_state, state_path_for, verify_sha256
+
+ProgressCallback = Callable[[int, int, Optional[int]], None]
+"""Callback signature: (segment_index, bytes_just_written, total_size_or_none)."""
+
+
+class DownloadPaused(Exception):
+    """Raised when a download is paused or cancelled cleanly after saving state."""
+
+
+def _parse_filename_from_cd(content_disposition: str | None) -> Optional[str]:
+    """Extract a filename from a Content-Disposition header if present."""
+    if not content_disposition:
+        return None
+
+    match_ext = re.search(r"filename\*\s*=\s*[^']*'[^']*'(?P<name>[^;]+)", content_disposition, re.IGNORECASE)
+    if match_ext:
+        return Path(unquote(match_ext.group("name").strip().strip('"'))).name
+
+    match_std = re.search(r'filename\s*=\s*"?(?P<name>[^";]+)"?', content_disposition, re.IGNORECASE)
+    if match_std:
+        return Path(unquote(match_std.group("name").strip())).name
+
+    return None
+
+
+def _filename_from_url(url: str) -> str:
+    """Derive a safe fallback filename from a URL."""
+    parsed = urlparse(url)
+    name = Path(unquote(parsed.path)).name
+    return name if name else "download.bin"
+
+
+def _parse_content_range_total(content_range: str | None) -> Optional[int]:
+    """Parse total size from a Content-Range header like 'bytes 0-0/12345'."""
+    if not content_range:
+        return None
+    match = re.search(r"/(\d+)$", content_range.strip())
+    return int(match.group(1)) if match else None
+
+
+async def probe_url(client: httpx.AsyncClient, url: str, headers: dict[str, str] | None = None) -> ProbeResult:
+    """Probe a URL via HEAD (with Range GET fallback) to determine size and range support."""
+    req_headers = dict(headers or {})
+    final_url = url
+    resp_headers: httpx.Headers | None = None
+    supports_ranges = False
+    total_size: Optional[int] = None
+
+    try:
+        head_resp = await client.head(url, headers=req_headers, follow_redirects=True)
+        if head_resp.status_code < 400:
+            final_url = str(head_resp.url)
+            resp_headers = head_resp.headers
+            accept_ranges = resp_headers.get("accept-ranges", "").lower()
+            supports_ranges = "bytes" in accept_ranges
+            if "content-length" in resp_headers and resp_headers["content-length"].isdigit():
+                total_size = int(resp_headers["content-length"])
+    except httpx.HTTPError:
+        pass
+
+    if resp_headers is None or not supports_ranges or total_size is None:
+        probe_headers = {**req_headers, "Range": "bytes=0-0"}
+        async with client.stream("GET", final_url, headers=probe_headers, follow_redirects=True) as get_resp:
+            get_resp.raise_for_status()
+            final_url = str(get_resp.url)
+            resp_headers = get_resp.headers
+            if get_resp.status_code == 206:
+                supports_ranges = True
+                total_size = _parse_content_range_total(resp_headers.get("content-range"))
+            elif "content-length" in resp_headers and resp_headers["content-length"].isdigit():
+                total_size = int(resp_headers["content-length"])
+
+    cd_name = _parse_filename_from_cd(resp_headers.get("content-disposition") if resp_headers else None)
+    filename = cd_name or _filename_from_url(final_url)
+
+    return ProbeResult(
+        url=url,
+        final_url=final_url,
+        filename=filename,
+        total_size=total_size,
+        supports_ranges=supports_ranges,
+        etag=resp_headers.get("etag") if resp_headers else None,
+        last_modified=resp_headers.get("last-modified") if resp_headers else None,
+    )
+
+
+def compute_segments(total_size: int, connections: int, min_segment_size: int) -> list[Segment]:
+    """Divide total_size into inclusive byte-range segments."""
+    if total_size <= 0:
+        return []
+
+    max_possible = max(1, total_size // max(1, min_segment_size))
+    count = max(1, min(connections, max_possible))
+    chunk = total_size // count
+
+    segments: list[Segment] = []
+    start = 0
+    for idx in range(count):
+        end = (total_size - 1) if idx == count - 1 else (start + chunk - 1)
+        segments.append(Segment(index=idx, start=start, end=end))
+        start = end + 1
+    return segments
+
+
+def _can_resume(saved: Optional[DownloadState], probe: ProbeResult, temp_dest: Path) -> bool:
+    """Verify saved state matches the remote resource and local .part file."""
+    if saved is None or not temp_dest.exists() or probe.total_size is None:
+        return False
+    if saved.total_size != probe.total_size:
+        return False
+    if temp_dest.stat().st_size != probe.total_size:
+        return False
+    if saved.etag and probe.etag and saved.etag != probe.etag:
+        return False
+    if saved.last_modified and probe.last_modified and saved.last_modified != probe.last_modified:
+        return False
+    return len(saved.segments) > 0
+
+
+async def _download_segment(
+    client: httpx.AsyncClient,
+    url: str,
+    segment: Segment,
+    fh,
+    file_lock: asyncio.Lock,
+    config: DownloadConfig,
+    limiter: Optional[TokenBucketLimiter] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    on_progress: Optional[ProgressCallback] = None,
+    total_size: Optional[int] = None,
+) -> None:
+    """Download a single byte-range segment with retry/backoff, rate limit, and pause support."""
+    if segment.completed or segment.current > segment.end:
+        segment.completed = True
+        return
+
+    for attempt in range(config.max_retries + 1):
+        if cancel_event and cancel_event.is_set():
+            raise DownloadPaused()
+        if segment.current > segment.end:
+            segment.completed = True
+            return
+
+        req_headers = {
+            **config.headers,
+            "Range": f"bytes={segment.current}-{segment.end}",
+        }
+        try:
+            async with client.stream("GET", url, headers=req_headers, follow_redirects=True) as resp:
+                if resp.status_code not in (200, 206):
+                    resp.raise_for_status()
+
+                async for chunk in resp.aiter_bytes(chunk_size=config.chunk_size):
+                    if cancel_event and cancel_event.is_set():
+                        raise DownloadPaused()
+                    if not chunk:
+                        continue
+                    remaining = segment.end - segment.current + 1
+                    if len(chunk) > remaining:
+                        chunk = chunk[:remaining]
+
+                    if limiter:
+                        await limiter.acquire(len(chunk))
+
+                    async with file_lock:
+                        fh.seek(segment.current)
+                        fh.write(chunk)
+
+                    written = len(chunk)
+                    segment.current += written
+                    if on_progress:
+                        on_progress(segment.index, written, total_size)
+
+                    if segment.current > segment.end:
+                        break
+
+            segment.completed = True
+            return
+        except DownloadPaused:
+            raise
+        except (httpx.HTTPError, OSError) as exc:
+            if attempt >= config.max_retries:
+                raise RuntimeError(
+                    f"Segment {segment.index} failed after {config.max_retries + 1} attempts: {exc}"
+                ) from exc
+            await asyncio.sleep(min(2**attempt, 8))
+
+
+async def _download_single_stream(
+    client: httpx.AsyncClient,
+    url: str,
+    output_path: Path,
+    config: DownloadConfig,
+    limiter: Optional[TokenBucketLimiter] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    on_progress: Optional[ProgressCallback] = None,
+    total_size: Optional[int] = None,
+) -> int:
+    """Fallback single-connection download when byte ranges are not supported."""
+    bytes_written = 0
+    async with client.stream("GET", url, headers=config.headers, follow_redirects=True) as resp:
+        resp.raise_for_status()
+        with open(output_path, "wb") as fh:
+            async for chunk in resp.aiter_bytes(chunk_size=config.chunk_size):
+                if cancel_event and cancel_event.is_set():
+                    raise DownloadPaused()
+                if not chunk:
+                    continue
+                if limiter:
+                    await limiter.acquire(len(chunk))
+                fh.write(chunk)
+                written = len(chunk)
+                bytes_written += written
+                if on_progress:
+                    on_progress(0, written, total_size)
+    return bytes_written
+
+
+async def _periodic_state_saver(
+    meta_path: Path,
+    probe: ProbeResult,
+    segments: list[Segment],
+    stop_event: asyncio.Event,
+) -> None:
+    """Persist segment offsets periodically so crashes/interrupts can resume."""
+    while not stop_event.is_set():
+        await asyncio.sleep(1.0)
+        if probe.total_size is not None:
+            state = DownloadState.from_segments(
+                url=probe.url,
+                final_url=probe.final_url,
+                total_size=probe.total_size,
+                etag=probe.etag,
+                last_modified=probe.last_modified,
+                segments=segments,
+            )
+            save_state(meta_path, state)
+
+
+async def download_file(
+    url: str,
+    output_path: Optional[Path] = None,
+    config: Optional[DownloadConfig] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    on_probe: Optional[Callable[[ProbeResult], None]] = None,
+    on_segments: Optional[Callable[[list[Segment]], None]] = None,
+    on_progress: Optional[ProgressCallback] = None,
+) -> DownloadResult:
+    """Download a file using segmented parallel connections with resume & rate-limit support."""
+    cfg = config or DownloadConfig()
+    start_time = time.perf_counter()
+    limiter = TokenBucketLimiter(cfg.max_speed_bps) if cfg.max_speed_bps else None
+
+    limits = httpx.Limits(
+        max_connections=max(cfg.connections + 4, 16),
+        max_keepalive_connections=max(cfg.connections, 8),
+    )
+    timeout = httpx.Timeout(cfg.timeout)
+
+    async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+        probe = await probe_url(client, url, headers=cfg.headers)
+        if on_probe:
+            on_probe(probe)
+
+        dest = Path(output_path) if output_path else Path.cwd() / probe.filename
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        temp_dest = dest.with_suffix(dest.suffix + ".part")
+        meta_path = state_path_for(dest)
+        resumed = False
+
+        if probe.supports_ranges and probe.total_size and probe.total_size > 0:
+            saved = load_state(meta_path)
+            if _can_resume(saved, probe, temp_dest):
+                assert saved is not None
+                segments = saved.to_segments()
+                resumed = True
+                if on_progress:
+                    already_done = sum(s.downloaded_bytes for s in segments)
+                    if already_done > 0:
+                        on_progress(-1, already_done, probe.total_size)
+            else:
+                segments = compute_segments(probe.total_size, cfg.connections, cfg.min_segment_size)
+                with open(temp_dest, "wb") as fh:
+                    fh.truncate(probe.total_size)
+
+            if on_segments:
+                on_segments(segments)
+
+            file_lock = asyncio.Lock()
+            stop_saver = asyncio.Event()
+            saver_task = asyncio.create_task(_periodic_state_saver(meta_path, probe, segments, stop_saver))
+
+            try:
+                with open(temp_dest, "r+b") as fh:
+                    tasks = [
+                        asyncio.create_task(
+                            _download_segment(
+                                client=client,
+                                url=probe.final_url,
+                                segment=seg,
+                                fh=fh,
+                                file_lock=file_lock,
+                                config=cfg,
+                                limiter=limiter,
+                                cancel_event=cancel_event,
+                                on_progress=on_progress,
+                                total_size=probe.total_size,
+                            )
+                        )
+                        for seg in segments
+                    ]
+                    try:
+                        await asyncio.gather(*tasks)
+                    except (DownloadPaused, asyncio.CancelledError):
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
+            except (DownloadPaused, asyncio.CancelledError):
+                state = DownloadState.from_segments(
+                    url=probe.url,
+                    final_url=probe.final_url,
+                    total_size=probe.total_size,
+                    etag=probe.etag,
+                    last_modified=probe.last_modified,
+                    segments=segments,
+                )
+                save_state(meta_path, state)
+                raise
+            finally:
+                stop_saver.set()
+                saver_task.cancel()
+                try:
+                    await saver_task
+                except asyncio.CancelledError:
+                    pass
+
+            temp_dest.replace(dest)
+            if meta_path.exists():
+                meta_path.unlink()
+            total_written = probe.total_size
+            segments_used = len(segments)
+        else:
+            if on_segments:
+                on_segments([])
+            total_written = await _download_single_stream(
+                client=client,
+                url=probe.final_url,
+                output_path=temp_dest,
+                config=cfg,
+                limiter=limiter,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                total_size=probe.total_size,
+            )
+            temp_dest.replace(dest)
+            segments_used = 1
+
+    sha_ok: Optional[bool] = None
+    if cfg.expected_sha256:
+        sha_ok = verify_sha256(dest, cfg.expected_sha256)
+        if not sha_ok:
+            raise ValueError(f"SHA-256 mismatch for {dest}")
+
+    elapsed = time.perf_counter() - start_time
+    return DownloadResult(
+        output_path=dest,
+        total_bytes=total_written,
+        elapsed_seconds=elapsed,
+        segments_used=segments_used,
+        resumed=resumed,
+        sha256_verified=sha_ok,
+    )

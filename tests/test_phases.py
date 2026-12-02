@@ -1,0 +1,204 @@
+"""Tests for Phases 2-5: resume, rate limit, checksum, queue, HLS parser, and IPC server."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from aiohttp.test_utils import AioHTTPTestCase
+
+from pydm.engine import DownloadPaused, download_file
+from pydm.gui import _fmt_bytes
+from pydm.media import is_stream_url, parse_hls_playlist
+from pydm.models import DownloadConfig
+from pydm.queue import DownloadQueue
+from pydm.ratelimit import parse_speed_limit
+from pydm.server import create_app
+from pydm.state import state_path_for
+
+
+class _SlowRangeHandler(BaseHTTPRequestHandler):
+    payload: bytes = b""
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002
+        return
+
+    def do_HEAD(self) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", '"test-etag-1"')
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        range_header = self.headers.get("Range")
+        if range_header and range_header.startswith("bytes="):
+            start_s, end_s = range_header.removeprefix("bytes=").split("-", 1)
+            start = int(start_s)
+            end = min(int(end_s), len(self.payload) - 1) if end_s else len(self.payload) - 1
+            chunk = self.payload[start : end + 1]
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(self.payload)}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", '"test-etag-1"')
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.payload)))
+            self.end_headers()
+            self.wfile.write(self.payload)
+
+
+class Phase2And3Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.payload = os.urandom(1024 * 1024)  # 1 MiB
+        self.sha256 = hashlib.sha256(self.payload).hexdigest()
+
+    def _start_server(self) -> tuple[ThreadingHTTPServer, str]:
+        handler = type("ConfiguredSlowHandler", (_SlowRangeHandler,), {"payload": self.payload})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        host, port = server.server_address
+        return server, f"http://{host}:{port}/archive.bin"
+
+    def test_speed_limit_parser(self) -> None:
+        self.assertEqual(parse_speed_limit("500K"), 500 * 1024)
+        self.assertEqual(parse_speed_limit("2M"), 2 * 1024 * 1024)
+        self.assertIsNone(parse_speed_limit("0"))
+        with self.assertRaises(ValueError):
+            parse_speed_limit("fast")
+
+    def test_hls_master_and_media_parsing(self) -> None:
+        master = """#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000
+low/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2500000
+high/index.m3u8
+"""
+        parsed_master = parse_hls_playlist(master, "https://cdn.example.com/video/master.m3u8")
+        self.assertTrue(parsed_master.is_master)
+        self.assertEqual(parsed_master.variants[0][1], "https://cdn.example.com/video/high/index.m3u8")
+
+        media = """#EXTM3U
+#EXTINF:4.0,
+seg0.ts
+#EXTINF:4.0,
+seg1.ts
+"""
+        parsed_media = parse_hls_playlist(media, "https://cdn.example.com/video/high/index.m3u8")
+        self.assertFalse(parsed_media.is_master)
+        self.assertEqual(
+            parsed_media.segments,
+            [
+                "https://cdn.example.com/video/high/seg0.ts",
+                "https://cdn.example.com/video/high/seg1.ts",
+            ],
+        )
+        self.assertTrue(is_stream_url("https://cdn.example.com/live/stream.m3u8?token=abc"))
+        self.assertFalse(is_stream_url("https://cdn.example.com/file.zip"))
+
+    async def test_pause_resume_and_checksum(self) -> None:
+        server, url = self._start_server()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dest = Path(tmpdir) / "resumable.bin"
+                cancel_ev = asyncio.Event()
+                seen_bytes = 0
+
+                def on_progress(_idx: int, written: int, _total) -> None:
+                    nonlocal seen_bytes
+                    seen_bytes += written
+                    if seen_bytes >= 128 * 1024:
+                        cancel_ev.set()
+
+                cfg = DownloadConfig(connections=4, min_segment_size=64 * 1024, chunk_size=32 * 1024)
+                with self.assertRaises(DownloadPaused):
+                    await download_file(url, output_path=dest, config=cfg, cancel_event=cancel_ev, on_progress=on_progress)
+
+                self.assertTrue(state_path_for(dest).exists())
+
+                cfg_resume = DownloadConfig(
+                    connections=4,
+                    min_segment_size=64 * 1024,
+                    expected_sha256=self.sha256,
+                )
+                result = await download_file(url, output_path=dest, config=cfg_resume)
+                self.assertTrue(result.resumed)
+                self.assertTrue(result.sha256_verified)
+                self.assertFalse(state_path_for(dest).exists())
+                self.assertEqual(hashlib.sha256(dest.read_bytes()).hexdigest(), self.sha256)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    async def test_queue_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = Path(tmpdir) / "q.db"
+            q = DownloadQueue(db_path=db, download_dir=Path(tmpdir))
+            job = q.add_job("https://example.com/test.zip", auto_start=False)
+            self.assertEqual(job.status, "queued")
+
+            q2 = DownloadQueue(db_path=db, download_dir=Path(tmpdir))
+            loaded = q2.get_job(job.id)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.url, "https://example.com/test.zip")
+
+    def test_gui_helpers(self) -> None:
+        self.assertEqual(_fmt_bytes(1024), "1.0 KiB")
+        self.assertEqual(_fmt_bytes(None), "—")
+
+
+class ServerApiTests(AioHTTPTestCase):
+    async def get_application(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.queue = DownloadQueue(
+            db_path=Path(self._tmpdir.name) / "q.db",
+            download_dir=Path(self._tmpdir.name),
+        )
+        return create_app(self.queue, api_token="secret-token")
+
+    async def tearDownAsync(self) -> None:
+        for task in list(self.queue._tasks.values()):
+            task.cancel()
+        if self.queue._tasks:
+            await asyncio.gather(*self.queue._tasks.values(), return_exceptions=True)
+        self._tmpdir.cleanup()
+
+    async def test_health_and_auth_and_crud(self) -> None:
+        resp = await self.client.request("GET", "/api/health")
+        self.assertEqual(resp.status, 200)
+        data = await resp.json()
+        self.assertEqual(data["status"], "ok")
+
+        unauth = await self.client.request("GET", "/api/downloads")
+        self.assertEqual(unauth.status, 401)
+
+        headers = {"X-PyDM-Token": "secret-token"}
+        created = await self.client.request(
+            "POST",
+            "/api/downloads",
+            headers=headers,
+            json={"url": "https://example.com/file.iso", "connections": 4},
+        )
+        self.assertEqual(created.status, 201)
+        job = await created.json()
+
+        listed = await self.client.request("GET", "/api/downloads", headers=headers)
+        self.assertEqual(listed.status, 200)
+        jobs = (await listed.json())["downloads"]
+        self.assertEqual(len(jobs), 1)
+
+        deleted = await self.client.request("DELETE", f"/api/downloads/{job['id']}", headers=headers)
+        self.assertEqual(deleted.status, 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

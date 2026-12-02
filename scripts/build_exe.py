@@ -1,0 +1,39 @@
+"""Helper script to package pydm-gui into a standalone executable using PyInstaller."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def main() -> int:
+    if not shutil.which("pyinstaller"):
+        print("PyInstaller is not installed. Install it with: pip install pyinstaller")
+        return 1
+
+    root = Path(__file__).resolve().parent.parent
+    entry = root / "scripts" / "launcher_gui.py"
+    cmd = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--onefile",
+        "--windowed",
+        "--noconfirm",
+        "--clean",
+        "--paths",
+        str(root / "src"),
+        "--collect-all",
+        "customtkinter",
+        "--name",
+        "PyDM",
+        str(entry),
+    ]
+    print("Running:", " ".join(cmd))
+    return subprocess.call(cmd, cwd=root)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PyDM Connector</title>
+  <style>
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 12px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-size: 13px;
+    }
+    h1 { font-size: 15px; margin: 0 0 10px; color: #38bdf8; }
+    .row { display: flex; gap: 6px; margin-bottom: 10px; }
+    input[type="text"] {
+      flex: 1;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #f8fafc;
+    }
+    button {
+      padding: 6px 10px;
+      border: none;
+      border-radius: 6px;
+      background: #2563eb;
+      color: #fff;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button:hover { background: #1d4ed8; }
+    .toggle { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+    .list { max-height: 200px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+    .item {
+      background: #1e293b;
+      padding: 8px;
+      border-radius: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .url { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+    .status { font-size: 12px; color: #94a3b8; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <h1>PyDM Connector</h1>
+  <div class="row">
+    <input id="manualUrl" type="text" placeholder="Paste download URL..." />
+    <button id="sendManual">Download</button>
+  </div>
+  <label class="toggle">
+    <input id="interceptToggle" type="checkbox" />
+    Auto-intercept browser downloads
+  </label>
+  <div class="list" id="mediaList"></div>
+  <div class="status" id="status">Checking PyDM daemon...</div>
+  <script src="popup.js"></script>
+</body>
+</html>

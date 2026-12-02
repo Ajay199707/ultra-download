@@ -1,0 +1,342 @@
+"""Persistent SQLite-backed download queue manager."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+from .engine import DownloadPaused, download_file
+from .models import DownloadConfig, ProbeResult, Segment
+
+
+@dataclass
+class DownloadJob:
+    """Represents a managed download job in the queue."""
+
+    id: str
+    url: str
+    output_path: str
+    filename: str
+    status: str = "queued"  # queued | downloading | paused | completed | failed
+    total_bytes: Optional[int] = None
+    downloaded_bytes: int = 0
+    speed_bps: float = 0.0
+    connections: int = 8
+    max_speed_bps: Optional[int] = None
+    headers: dict[str, str] = field(default_factory=dict)
+    error: Optional[str] = None
+    created_at: float = field(default_factory=time.time)
+    live_segments: list[Segment] = field(default_factory=list, repr=False)
+
+    def segments_info(self) -> list[dict]:
+        return [
+            {
+                "index": s.index,
+                "downloaded": s.downloaded_bytes,
+                "total": s.total_bytes,
+                "completed": s.completed,
+            }
+            for s in self.live_segments
+        ]
+
+    def to_dict(self) -> dict:
+        pct = 0.0
+        if self.total_bytes and self.total_bytes > 0:
+            pct = min(100.0, (self.downloaded_bytes / self.total_bytes) * 100.0)
+        return {
+            "id": self.id,
+            "url": self.url,
+            "output_path": self.output_path,
+            "filename": self.filename,
+            "status": self.status,
+            "total_bytes": self.total_bytes,
+            "downloaded_bytes": self.downloaded_bytes,
+            "progress_pct": round(pct, 1),
+            "speed_bps": round(self.speed_bps, 1),
+            "connections": self.connections,
+            "max_speed_bps": self.max_speed_bps,
+            "error": self.error,
+            "created_at": self.created_at,
+        }
+
+
+def default_db_path() -> Path:
+    return Path.home() / ".pydm" / "queue.db"
+
+
+class DownloadQueue:
+    """Async download queue with SQLite persistence and concurrency control."""
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        download_dir: Optional[Path] = None,
+        max_concurrent: int = 3,
+        on_update: Optional[Callable[[DownloadJob], None]] = None,
+    ) -> None:
+        self.db_path = db_path or default_db_path()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.download_dir = download_dir or (Path.home() / "Downloads")
+        self.download_dir.mkdir(parents=True, exist_ok=True)
+        self.max_concurrent = max(1, max_concurrent)
+        self.on_update = on_update
+
+        self._jobs: dict[str, DownloadJob] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._cancel_events: dict[str, asyncio.Event] = {}
+        self._init_db()
+        self._load_jobs()
+
+    def _connect(self):
+        return contextlib.closing(sqlite3.connect(self.db_path))
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    output_path TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    total_bytes INTEGER,
+                    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                    connections INTEGER NOT NULL DEFAULT 8,
+                    max_speed_bps INTEGER,
+                    headers_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.commit()
+
+    def _load_jobs(self) -> None:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, url, output_path, filename, status, total_bytes, downloaded_bytes, "
+                "connections, max_speed_bps, headers_json, error, created_at FROM jobs ORDER BY created_at DESC"
+            ).fetchall()
+        for r in rows:
+            status = "paused" if r[4] == "downloading" else r[4]
+            self._jobs[r[0]] = DownloadJob(
+                id=r[0],
+                url=r[1],
+                output_path=r[2],
+                filename=r[3],
+                status=status,
+                total_bytes=r[5],
+                downloaded_bytes=r[6],
+                connections=r[7],
+                max_speed_bps=r[8],
+                headers=json.loads(r[9] or "{}"),
+                error=r[10],
+                created_at=r[11],
+            )
+
+    def _save_job(self, job: DownloadJob) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs (id, url, output_path, filename, status, total_bytes, downloaded_bytes,
+                                  connections, max_speed_bps, headers_json, error, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    output_path=excluded.output_path,
+                    filename=excluded.filename,
+                    status=excluded.status,
+                    total_bytes=excluded.total_bytes,
+                    downloaded_bytes=excluded.downloaded_bytes,
+                    connections=excluded.connections,
+                    max_speed_bps=excluded.max_speed_bps,
+                    headers_json=excluded.headers_json,
+                    error=excluded.error
+                """,
+                (
+                    job.id,
+                    job.url,
+                    job.output_path,
+                    job.filename,
+                    job.status,
+                    job.total_bytes,
+                    job.downloaded_bytes,
+                    job.connections,
+                    job.max_speed_bps,
+                    json.dumps(job.headers),
+                    job.error,
+                    job.created_at,
+                ),
+            )
+            conn.commit()
+        if self.on_update:
+            self.on_update(job)
+
+    def list_jobs(self) -> list[DownloadJob]:
+        return list(self._jobs.values())
+
+    def get_job(self, job_id: str) -> Optional[DownloadJob]:
+        return self._jobs.get(job_id)
+
+    def add_job(
+        self,
+        url: str,
+        filename: Optional[str] = None,
+        output_path: Optional[Path] = None,
+        connections: int = 8,
+        max_speed_bps: Optional[int] = None,
+        headers: Optional[dict[str, str]] = None,
+        auto_start: bool = True,
+    ) -> DownloadJob:
+        job_id = uuid.uuid4().hex[:10]
+        guessed_name = filename or Path(url.split("?")[0]).name or f"download_{job_id}.bin"
+        dest = output_path or (self.download_dir / guessed_name)
+        job = DownloadJob(
+            id=job_id,
+            url=url,
+            output_path=str(dest),
+            filename=dest.name,
+            status="queued",
+            connections=max(1, connections),
+            max_speed_bps=max_speed_bps,
+            headers=dict(headers or {}),
+        )
+        self._jobs[job_id] = job
+        self._save_job(job)
+        if auto_start:
+            self._schedule_next()
+        return job
+
+    def _active_count(self) -> int:
+        return sum(1 for t in self._tasks.values() if not t.done())
+
+    def _schedule_next(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        while self._active_count() < self.max_concurrent:
+            next_job = next(
+                (j for j in reversed(list(self._jobs.values())) if j.status == "queued"),
+                None,
+            )
+            if next_job is None:
+                break
+            cancel_ev = asyncio.Event()
+            self._cancel_events[next_job.id] = cancel_ev
+            next_job.status = "downloading"
+            next_job.error = None
+            self._save_job(next_job)
+            self._tasks[next_job.id] = loop.create_task(self._run_job(next_job, cancel_ev))
+
+    async def _run_job(self, job: DownloadJob, cancel_ev: asyncio.Event) -> None:
+        last_tick = time.monotonic()
+        bytes_since_tick = 0
+        job.downloaded_bytes = 0
+
+        def on_probe(probe: ProbeResult) -> None:
+            job.total_bytes = probe.total_size
+            if not job.output_path or job.filename.startswith("download_"):
+                job.filename = probe.filename
+                job.output_path = str(Path(job.output_path).parent / probe.filename)
+            self._save_job(job)
+
+        def on_segments(segments: list[Segment]) -> None:
+            job.live_segments = segments
+            if self.on_update:
+                self.on_update(job)
+
+        def on_progress(_seg_idx: int, written: int, _total: Optional[int]) -> None:
+            nonlocal last_tick, bytes_since_tick
+            job.downloaded_bytes += written
+            bytes_since_tick += written
+            now = time.monotonic()
+            dt = now - last_tick
+            if dt >= 0.4:
+                job.speed_bps = bytes_since_tick / dt
+                last_tick = now
+                bytes_since_tick = 0
+                if self.on_update:
+                    self.on_update(job)
+
+        cfg = DownloadConfig(
+            connections=job.connections,
+            max_speed_bps=job.max_speed_bps,
+            headers=job.headers,
+        )
+        try:
+            res = await download_file(
+                url=job.url,
+                output_path=Path(job.output_path),
+                config=cfg,
+                cancel_event=cancel_ev,
+                on_probe=on_probe,
+                on_segments=on_segments,
+                on_progress=on_progress,
+            )
+            job.status = "completed"
+            job.total_bytes = res.total_bytes
+            job.downloaded_bytes = res.total_bytes
+            job.speed_bps = 0.0
+            self._save_job(job)
+        except (DownloadPaused, asyncio.CancelledError):
+            job.status = "paused"
+            job.speed_bps = 0.0
+            self._save_job(job)
+        except Exception as exc:
+            job.status = "failed"
+            job.speed_bps = 0.0
+            job.error = str(exc)
+            self._save_job(job)
+        finally:
+            self._tasks.pop(job.id, None)
+            self._cancel_events.pop(job.id, None)
+            self._schedule_next()
+
+    def pause_job(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if not job:
+            return False
+        if job.status == "downloading":
+            ev = self._cancel_events.get(job_id)
+            if ev:
+                ev.set()
+            task = self._tasks.get(job_id)
+            if task and not task.done():
+                task.cancel()
+            return True
+        if job.status == "queued":
+            job.status = "paused"
+            self._save_job(job)
+            return True
+        return False
+
+    def resume_job(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if not job or job.status not in ("paused", "failed"):
+            return False
+        job.status = "queued"
+        job.error = None
+        self._save_job(job)
+        self._schedule_next()
+        return True
+
+    def remove_job(self, job_id: str) -> bool:
+        job = self._jobs.pop(job_id, None)
+        if not job:
+            return False
+        ev = self._cancel_events.get(job_id)
+        if ev:
+            ev.set()
+        with self._connect() as conn:
+            conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+            conn.commit()
+        return True

@@ -1,0 +1,672 @@
+"""Modern CustomTkinter Desktop GUI for PyDM with live speed graph, cards, and IPC daemon."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from collections import deque
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Optional
+
+import customtkinter as ctk
+
+from .queue import DownloadJob, DownloadQueue
+from .ratelimit import parse_speed_limit
+from .server import serve_daemon
+
+
+def _fmt_bytes(num: Optional[int | float]) -> str:
+    if num is None:
+        return "—"
+    val = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if val < 1024.0 or unit == "GiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} GiB"
+
+
+def _fmt_eta(total_bytes: Optional[int], downloaded: int, speed_bps: float) -> str:
+    if not total_bytes or speed_bps <= 1.0 or downloaded >= total_bytes:
+        return "—"
+    secs = int((total_bytes - downloaded) / speed_bps)
+    if secs < 60:
+        return f"{secs}s"
+    mins, sec = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m {sec}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins}m"
+
+
+def _open_path(path: Path, select_in_folder: bool = False) -> None:
+    if sys.platform == "win32":
+        if select_in_folder and path.exists():
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        elif path.exists():
+            os.startfile(str(path))
+        elif path.parent.exists():
+            os.startfile(str(path.parent))
+    elif sys.platform == "darwin":
+        target = ["-R", str(path)] if select_in_folder else [str(path)]
+        subprocess.Popen(["open", *target])
+    else:
+        target = str(path.parent if select_in_folder else path)
+        subprocess.Popen(["xdg-open", target])
+
+
+STATUS_COLORS = {
+    "downloading": ("#2563eb", "#3b82f6"),
+    "queued": ("#64748b", "#94a3b8"),
+    "paused": ("#d97706", "#f59e0b"),
+    "completed": ("#16a34a", "#22c55e"),
+    "failed": ("#dc2626", "#ef4444"),
+}
+
+
+class _DownloadCard(ctk.CTkFrame):
+    """Reusable card widget representing a single download job."""
+
+    def __init__(self, master, job: DownloadJob, app: "PyDMApp") -> None:
+        super().__init__(master, corner_radius=10, fg_color=("#f8fafc", "#1e293b"), border_width=1, border_color=("#e2e8f0", "#334155"))
+        self.job_id = job.id
+        self.app = app
+        self._last_status: Optional[str] = None
+        self._segments_expanded = False
+        self._seg_rows: list[tuple[ctk.CTkLabel, ctk.CTkProgressBar, ctk.CTkLabel]] = []
+
+        self.grid_columnconfigure(0, weight=1)
+
+        # Header row: filename + status pill
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        top.grid_columnconfigure(0, weight=1)
+
+        self.title_lbl = ctk.CTkLabel(
+            top, text=job.filename, font=ctk.CTkFont(size=14, weight="bold"), anchor="w"
+        )
+        self.title_lbl.grid(row=0, column=0, sticky="w")
+
+        self.status_badge = ctk.CTkLabel(
+            top,
+            text=job.status.upper(),
+            font=ctk.CTkFont(size=11, weight="bold"),
+            corner_radius=6,
+            padx=8,
+            pady=2,
+            text_color="#ffffff",
+        )
+        self.status_badge.grid(row=0, column=1, sticky="e", padx=(8, 0))
+
+        # Progress bar
+        self.progress_bar = ctk.CTkProgressBar(self, height=8, corner_radius=4)
+        self.progress_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(4, 4))
+        self.progress_bar.set(0.0)
+
+        # Compact multi-segment visual strip (shows all parallel connections at a glance)
+        self.seg_canvas = tk.Canvas(self, height=8, bg="#0f172a", highlightthickness=0)
+        self.seg_canvas.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
+
+        # Bottom row: stats + action buttons
+        bottom = ctk.CTkFrame(self, fg_color="transparent")
+        bottom.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
+        bottom.grid_columnconfigure(0, weight=1)
+
+        self.meta_lbl = ctk.CTkLabel(
+            bottom,
+            text="",
+            font=ctk.CTkFont(size=12),
+            text_color=("#475569", "#94a3b8"),
+            anchor="w",
+        )
+        self.meta_lbl.grid(row=0, column=0, sticky="w")
+
+        self.btn_box = ctk.CTkFrame(bottom, fg_color="transparent")
+        self.btn_box.grid(row=0, column=1, sticky="e")
+
+        self.seg_btn = ctk.CTkButton(
+            self.btn_box,
+            text="Segments ▾",
+            width=86,
+            height=26,
+            corner_radius=6,
+            fg_color=("#e2e8f0", "#334155"),
+            hover_color=("#cbd5e1", "#475569"),
+            text_color=("#0f172a", "#f8fafc"),
+            font=ctk.CTkFont(size=12),
+            command=self._toggle_segments,
+        )
+        self.seg_btn.pack(side="left", padx=(0, 6))
+
+        self.primary_btn = ctk.CTkButton(
+            self.btn_box, width=76, height=26, corner_radius=6, font=ctk.CTkFont(size=12, weight="bold")
+        )
+        self.primary_btn.pack(side="left", padx=(0, 6))
+
+        self.folder_btn = ctk.CTkButton(
+            self.btn_box,
+            text="Folder",
+            width=64,
+            height=26,
+            corner_radius=6,
+            fg_color=("#e2e8f0", "#334155"),
+            hover_color=("#cbd5e1", "#475569"),
+            text_color=("#0f172a", "#f8fafc"),
+            font=ctk.CTkFont(size=12),
+            command=lambda: _open_path(Path(job.output_path), select_in_folder=True),
+        )
+        self.folder_btn.pack(side="left", padx=(0, 6))
+
+        self.remove_btn = ctk.CTkButton(
+            self.btn_box,
+            text="Remove",
+            width=68,
+            height=26,
+            corner_radius=6,
+            fg_color="transparent",
+            border_width=1,
+            border_color=("#cbd5e1", "#475569"),
+            hover_color=("#fee2e2", "#7f1d1d"),
+            text_color=("#64748b", "#cbd5e1"),
+            font=ctk.CTkFont(size=12),
+            command=lambda: self.app.remove_job(self.job_id),
+        )
+        self.remove_btn.pack(side="left")
+
+        # Collapsible per-segment breakdown panel
+        self.segments_panel = ctk.CTkFrame(self, fg_color=("#f1f5f9", "#0f172a"), corner_radius=8)
+
+        self.update_from_job(job)
+
+    def _toggle_segments(self) -> None:
+        self._segments_expanded = not self._segments_expanded
+        if self._segments_expanded:
+            self.seg_btn.configure(text="Segments ▴")
+            self.segments_panel.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
+        else:
+            self.seg_btn.configure(text="Segments ▾")
+            self.segments_panel.grid_forget()
+
+    def _draw_segment_strip(self, segs: list[dict]) -> None:
+        c = self.seg_canvas
+        c.delete("all")
+        is_dark = ctk.get_appearance_mode() == "Dark"
+        c.configure(bg="#0f172a" if is_dark else "#e2e8f0")
+        if not segs:
+            return
+        w = max(c.winfo_width(), 200)
+        h = 8
+        n = len(segs)
+        gap = 3
+        seg_w = max(4.0, (w - gap * (n - 1)) / n)
+        for i, seg in enumerate(segs):
+            x0 = i * (seg_w + gap)
+            x1 = x0 + seg_w
+            c.create_rectangle(x0, 0, x1, h, fill="#334155" if is_dark else "#cbd5e1", outline="")
+            frac = min(1.0, seg["downloaded"] / max(1, seg["total"]))
+            if frac > 0:
+                fill_color = "#22c55e" if seg["completed"] else "#38bdf8"
+                c.create_rectangle(x0, 0, x0 + seg_w * frac, h, fill=fill_color, outline="")
+
+    def _update_segment_rows(self, segs: list[dict], status: str = "") -> None:
+        if not segs:
+            if len(self._seg_rows) != 0 or not self.segments_panel.winfo_children():
+                for child in self.segments_panel.winfo_children():
+                    child.destroy()
+                self._seg_rows.clear()
+                msg = (
+                    "Single-stream mode (1 connection — server does not support byte ranges)."
+                    if status == "downloading"
+                    else "No active segment data (paused or completed)."
+                )
+                ctk.CTkLabel(
+                    self.segments_panel,
+                    text=msg,
+                    font=ctk.CTkFont(size=11),
+                    text_color=("#475569", "#94a3b8"),
+                ).pack(padx=12, pady=8, anchor="w")
+            return
+
+        if len(self._seg_rows) != len(segs):
+            for child in self.segments_panel.winfo_children():
+                child.destroy()
+            self._seg_rows.clear()
+            self.segments_panel.grid_columnconfigure(1, weight=1)
+            for idx, seg in enumerate(segs):
+                lbl = ctk.CTkLabel(
+                    self.segments_panel,
+                    text=f"Conn {seg['index'] + 1}",
+                    font=ctk.CTkFont(size=11, weight="bold"),
+                    width=56,
+                    anchor="w",
+                )
+                lbl.grid(row=idx, column=0, padx=(10, 8), pady=3, sticky="w")
+                bar = ctk.CTkProgressBar(self.segments_panel, height=6, corner_radius=3)
+                bar.grid(row=idx, column=1, padx=4, pady=3, sticky="ew")
+                stat = ctk.CTkLabel(
+                    self.segments_panel,
+                    text="0%",
+                    font=ctk.CTkFont(size=11),
+                    text_color=("#475569", "#94a3b8"),
+                    width=135,
+                    anchor="e",
+                )
+                stat.grid(row=idx, column=2, padx=(8, 10), pady=3, sticky="e")
+                self._seg_rows.append((lbl, bar, stat))
+
+        for seg, (_lbl, bar, stat) in zip(segs, self._seg_rows):
+            frac = min(1.0, seg["downloaded"] / max(1, seg["total"]))
+            bar.set(frac)
+            stat.configure(text=f"{frac * 100:.0f}% ({_fmt_bytes(seg['downloaded'])})")
+
+    def update_from_job(self, job: DownloadJob) -> None:
+        data = job.to_dict()
+        pct = data["progress_pct"]
+        self.title_lbl.configure(text=job.filename)
+        self.progress_bar.set(max(0.0, min(1.0, pct / 100.0)))
+
+        segs = job.segments_info()
+        self._draw_segment_strip(segs)
+        if self._segments_expanded:
+            self._update_segment_rows(segs, job.status)
+
+        size_part = f"{_fmt_bytes(job.downloaded_bytes)} / {_fmt_bytes(job.total_bytes)}"
+        if job.status == "downloading":
+            eta = _fmt_eta(job.total_bytes, job.downloaded_bytes, job.speed_bps)
+            meta = f"{pct:.1f}%  •  {size_part}  •  {_fmt_bytes(job.speed_bps)}/s  •  ETA {eta}"
+        elif job.status == "failed" and job.error:
+            meta = f"{pct:.1f}%  •  {size_part}  •  Error: {job.error[:60]}"
+        else:
+            meta = f"{pct:.1f}%  •  {size_part}"
+        self.meta_lbl.configure(text=meta)
+
+        if job.status != self._last_status:
+            self._last_status = job.status
+            color = STATUS_COLORS.get(job.status, ("#64748b", "#64748b"))
+            self.status_badge.configure(text=job.status.upper(), fg_color=color)
+
+            if job.status in ("downloading", "queued"):
+                self.primary_btn.configure(
+                    text="Pause",
+                    fg_color=("#d97706", "#b45309"),
+                    hover_color=("#b45309", "#92400e"),
+                    command=lambda: self.app.pause_job(self.job_id),
+                )
+            elif job.status in ("paused", "failed"):
+                self.primary_btn.configure(
+                    text="Resume",
+                    fg_color=("#2563eb", "#1d4ed8"),
+                    hover_color=("#1d4ed8", "#1e40af"),
+                    command=lambda: self.app.resume_job(self.job_id),
+                )
+            else:  # completed
+                self.primary_btn.configure(
+                    text="Open",
+                    fg_color=("#16a34a", "#15803d"),
+                    hover_color=("#15803d", "#166534"),
+                    command=lambda p=Path(job.output_path): _open_path(p, select_in_folder=False),
+                )
+
+
+class PyDMApp:
+    """Modern CustomTkinter desktop application for PyDM."""
+
+    def __init__(self, root: ctk.CTk, port: int = 9090) -> None:
+        self.root = root
+        self.port = port
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.root.title("PyDM — Xtreme Download Manager")
+        self.root.geometry("1040x640")
+        self.root.minsize(820, 500)
+
+        self.loop = asyncio.new_event_loop()
+        self.queue = DownloadQueue()
+        self._bg_thread = threading.Thread(target=self._run_async_loop, daemon=True)
+        self._bg_thread.start()
+
+        self._filter = "all"
+        self._cards: dict[str, _DownloadCard] = {}
+        self._speed_history: deque[float] = deque([0.0] * 60, maxlen=60)
+        self._last_clipboard: str = ""
+        self._watch_clipboard = ctk.BooleanVar(value=False)
+
+        self._build_ui()
+        self._refresh_ui()
+
+    def _run_async_loop(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.create_task(serve_daemon(self.queue, host="127.0.0.1", port=self.port))
+        self.loop.run_forever()
+
+    def _build_ui(self) -> None:
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+
+        # --- Left Sidebar ---
+        sidebar = ctk.CTkFrame(self.root, width=220, corner_radius=0, fg_color=("#e2e8f0", "#0f172a"))
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.grid_rowconfigure(8, weight=1)
+
+        logo = ctk.CTkLabel(sidebar, text="PyDM", font=ctk.CTkFont(size=24, weight="bold"), text_color=("#1d4ed8", "#38bdf8"))
+        logo.grid(row=0, column=0, padx=20, pady=(20, 2), sticky="w")
+        sub = ctk.CTkLabel(sidebar, text="Segmented Downloader", font=ctk.CTkFont(size=12), text_color=("#475569", "#94a3b8"))
+        sub.grid(row=1, column=0, padx=20, pady=(0, 16), sticky="w")
+
+        add_btn = ctk.CTkButton(
+            sidebar,
+            text="+  New Download",
+            height=38,
+            corner_radius=8,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            command=lambda: self._open_add_dialog(),
+        )
+        add_btn.grid(row=2, column=0, padx=16, pady=(0, 16), sticky="ew")
+
+        self._filter_btns: dict[str, ctk.CTkButton] = {}
+        filters = [
+            ("all", "All Downloads"),
+            ("downloading", "Downloading"),
+            ("paused", "Paused"),
+            ("completed", "Completed"),
+            ("failed", "Failed"),
+        ]
+        for idx, (key, label) in enumerate(filters, start=3):
+            btn = ctk.CTkButton(
+                sidebar,
+                text=label,
+                height=34,
+                corner_radius=8,
+                anchor="w",
+                fg_color="transparent",
+                text_color=("#0f172a", "#e2e8f0"),
+                hover_color=("#cbd5e1", "#1e293b"),
+                command=lambda k=key: self._set_filter(k),
+            )
+            btn.grid(row=idx, column=0, padx=12, pady=2, sticky="ew")
+            self._filter_btns[key] = btn
+
+        # Bottom sidebar controls
+        bottom_side = ctk.CTkFrame(sidebar, fg_color="transparent")
+        bottom_side.grid(row=9, column=0, padx=16, pady=16, sticky="sew")
+
+        clip_sw = ctk.CTkSwitch(
+            bottom_side,
+            text="Watch Clipboard",
+            variable=self._watch_clipboard,
+            font=ctk.CTkFont(size=12),
+        )
+        clip_sw.pack(anchor="w", pady=(0, 10))
+
+        self.theme_btn = ctk.CTkButton(
+            bottom_side,
+            text="Switch to Light Mode",
+            height=30,
+            corner_radius=6,
+            fg_color=("#cbd5e1", "#1e293b"),
+            hover_color=("#94a3b8", "#334155"),
+            text_color=("#0f172a", "#e2e8f0"),
+            font=ctk.CTkFont(size=12),
+            command=self._toggle_theme,
+        )
+        self.theme_btn.pack(fill="x", pady=(0, 10))
+
+        folder_btn = ctk.CTkButton(
+            bottom_side,
+            text="Change Save Folder",
+            height=30,
+            corner_radius=6,
+            fg_color=("#cbd5e1", "#1e293b"),
+            hover_color=("#94a3b8", "#334155"),
+            text_color=("#0f172a", "#e2e8f0"),
+            font=ctk.CTkFont(size=12),
+            command=self._choose_folder,
+        )
+        folder_btn.pack(fill="x", pady=(0, 8))
+
+        self.daemon_lbl = ctk.CTkLabel(
+            bottom_side,
+            text=f"● Daemon : {self.port}",
+            font=ctk.CTkFont(size=11),
+            text_color=("#16a34a", "#4ade80"),
+        )
+        self.daemon_lbl.pack(anchor="w")
+
+        # --- Main Content Area ---
+        main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=("#f1f5f9", "#0b1120"))
+        main.grid(row=0, column=1, sticky="nsew")
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
+
+        # Top Stats + Live Speed Graph
+        header = ctk.CTkFrame(main, corner_radius=10, fg_color=("#ffffff", "#111827"))
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(16, 10))
+        header.grid_columnconfigure(1, weight=1)
+
+        stats_box = ctk.CTkFrame(header, fg_color="transparent")
+        stats_box.grid(row=0, column=0, padx=16, pady=12, sticky="w")
+
+        self.speed_lbl = ctk.CTkLabel(
+            stats_box, text="0.0 B/s", font=ctk.CTkFont(size=22, weight="bold"), text_color=("#2563eb", "#38bdf8")
+        )
+        self.speed_lbl.pack(anchor="w")
+
+        self.summary_lbl = ctk.CTkLabel(
+            stats_box, text="0 active  •  0 completed", font=ctk.CTkFont(size=12), text_color=("#475569", "#94a3b8")
+        )
+        self.summary_lbl.pack(anchor="w")
+
+        self.graph_canvas = tk.Canvas(header, height=54, bg="#111827", highlightthickness=0)
+        self.graph_canvas.grid(row=0, column=1, sticky="ew", padx=(8, 16), pady=12)
+
+        # Scrollable Downloads List
+        self.scroll_frame = ctk.CTkScrollableFrame(main, fg_color="transparent")
+        self.scroll_frame.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.scroll_frame.grid_columnconfigure(0, weight=1)
+
+        self.empty_lbl = ctk.CTkLabel(
+            self.scroll_frame,
+            text="No downloads yet.\nClick '+ New Download' or use the browser extension.",
+            font=ctk.CTkFont(size=14),
+            text_color=("#64748b", "#64748b"),
+        )
+
+        self._set_filter("all")
+
+    def _set_filter(self, key: str) -> None:
+        self._filter = key
+        for k, btn in self._filter_btns.items():
+            if k == key:
+                btn.configure(fg_color=("#cbd5e1", "#1e293b"))
+            else:
+                btn.configure(fg_color="transparent")
+        self._rebuild_visible_cards()
+
+    def _toggle_theme(self) -> None:
+        current = ctk.get_appearance_mode()
+        if current == "Dark":
+            ctk.set_appearance_mode("light")
+            self.theme_btn.configure(text="Switch to Dark Mode")
+            self.graph_canvas.configure(bg="#ffffff")
+        else:
+            ctk.set_appearance_mode("dark")
+            self.theme_btn.configure(text="Switch to Light Mode")
+            self.graph_canvas.configure(bg="#111827")
+
+    def _choose_folder(self) -> None:
+        chosen = filedialog.askdirectory(initialdir=str(self.queue.download_dir))
+        if chosen:
+            self.queue.download_dir = Path(chosen)
+            messagebox.showinfo("Save Folder Updated", f"Downloads will be saved to:\n{chosen}", parent=self.root)
+
+    def _open_add_dialog(self, prefill_url: str = "") -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("New Download")
+        dlg.geometry("500x280")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        dlg.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(dlg, text="Download URL:", font=ctk.CTkFont(size=13, weight="bold")).grid(
+            row=0, column=0, padx=16, pady=(20, 6), sticky="w"
+        )
+        url_var = ctk.StringVar(value=prefill_url)
+        url_entry = ctk.CTkEntry(dlg, textvariable=url_var, placeholder_text="https://example.com/file.zip or .m3u8")
+        url_entry.grid(row=0, column=1, columnspan=2, padx=(0, 16), pady=(20, 6), sticky="ew")
+        url_entry.focus_set()
+
+        ctk.CTkLabel(dlg, text="Filename (optional):").grid(row=1, column=0, padx=16, pady=6, sticky="w")
+        name_var = ctk.StringVar()
+        ctk.CTkEntry(dlg, textvariable=name_var, placeholder_text="Auto-detect from server").grid(
+            row=1, column=1, columnspan=2, padx=(0, 16), pady=6, sticky="ew"
+        )
+
+        ctk.CTkLabel(dlg, text="Connections:").grid(row=2, column=0, padx=16, pady=6, sticky="w")
+        conn_var = ctk.StringVar(value="8")
+        ctk.CTkEntry(dlg, textvariable=conn_var, width=80).grid(row=2, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Max Speed (e.g. 2M):").grid(row=3, column=0, padx=16, pady=6, sticky="w")
+        speed_var = ctk.StringVar(value="")
+        ctk.CTkEntry(dlg, textvariable=speed_var, width=120, placeholder_text="Unlimited").grid(
+            row=3, column=1, pady=6, sticky="w"
+        )
+
+        def submit() -> None:
+            url = url_var.get().strip()
+            if not url.startswith(("http://", "https://")):
+                messagebox.showerror("Invalid URL", "Please enter a valid http(s) URL.", parent=dlg)
+                return
+            try:
+                conns = max(1, int(conn_var.get().strip() or "8"))
+                max_bps = parse_speed_limit(speed_var.get().strip() or None)
+            except ValueError as exc:
+                messagebox.showerror("Invalid Option", str(exc), parent=dlg)
+                return
+
+            fname = name_var.get().strip() or None
+            self.loop.call_soon_threadsafe(
+                lambda: self.queue.add_job(url=url, filename=fname, connections=conns, max_speed_bps=max_bps)
+            )
+            dlg.destroy()
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=4, column=0, columnspan=3, padx=16, pady=(20, 12), sticky="e")
+        ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
+            side="left", padx=(0, 8)
+        )
+        ctk.CTkButton(btn_row, text="Start Download", command=submit).pack(side="left")
+
+    def pause_job(self, job_id: str) -> None:
+        self.loop.call_soon_threadsafe(lambda: self.queue.pause_job(job_id))
+
+    def resume_job(self, job_id: str) -> None:
+        self.loop.call_soon_threadsafe(lambda: self.queue.resume_job(job_id))
+
+    def remove_job(self, job_id: str) -> None:
+        self.loop.call_soon_threadsafe(lambda: self.queue.remove_job(job_id))
+
+    def _rebuild_visible_cards(self) -> None:
+        for card in self._cards.values():
+            card.destroy()
+        self._cards.clear()
+
+    def _draw_speed_graph(self) -> None:
+        c = self.graph_canvas
+        c.delete("all")
+        w = max(c.winfo_width(), 200)
+        h = max(c.winfo_height(), 50)
+        peak = max(max(self._speed_history), 1024.0)
+
+        points: list[float] = []
+        n = len(self._speed_history)
+        for i, val in enumerate(self._speed_history):
+            x = (i / max(1, n - 1)) * w
+            y = h - 4 - ((val / peak) * (h - 10))
+            points.extend([x, y])
+
+        if len(points) >= 4:
+            poly = [0, h, *points, w, h]
+            c.create_polygon(poly, fill="#1e3a5f", outline="")
+            c.create_line(*points, fill="#38bdf8", width=2, smooth=True)
+
+    def _check_clipboard(self) -> None:
+        if not self._watch_clipboard.get():
+            return
+        try:
+            text = self.root.clipboard_get().strip()
+        except tk.TclError:
+            return
+        if text != self._last_clipboard and text.startswith(("http://", "https://")) and " " not in text:
+            self._last_clipboard = text
+            if messagebox.askyesno("URL Detected in Clipboard", f"Download this URL?\n\n{text}", parent=self.root):
+                self._open_add_dialog(prefill_url=text)
+
+    def _refresh_ui(self) -> None:
+        jobs = self.queue.list_jobs()
+        visible = [j for j in jobs if self._filter == "all" or j.status == self._filter]
+
+        # Update sidebar counts
+        counts = {"all": len(jobs), "downloading": 0, "paused": 0, "completed": 0, "failed": 0}
+        total_speed = 0.0
+        for j in jobs:
+            if j.status in counts:
+                counts[j.status] += 1
+            if j.status == "downloading":
+                total_speed += j.speed_bps
+
+        labels = {
+            "all": "All Downloads",
+            "downloading": "Downloading",
+            "paused": "Paused",
+            "completed": "Completed",
+            "failed": "Failed",
+        }
+        for k, btn in self._filter_btns.items():
+            btn.configure(text=f"{labels[k]} ({counts[k]})")
+
+        self._speed_history.append(total_speed)
+        self.speed_lbl.configure(text=f"{_fmt_bytes(total_speed)}/s" if total_speed > 0 else "0.0 B/s")
+        self.summary_lbl.configure(
+            text=f"{counts['downloading']} active  •  {counts['paused']} paused  •  {counts['completed']} completed"
+        )
+        self._draw_speed_graph()
+
+        visible_ids = {j.id for j in visible}
+        for jid in list(self._cards.keys()):
+            if jid not in visible_ids:
+                self._cards.pop(jid).destroy()
+
+        if not visible:
+            self.empty_lbl.grid(row=0, column=0, pady=60)
+        else:
+            self.empty_lbl.grid_forget()
+            for row_idx, job in enumerate(visible):
+                card = self._cards.get(job.id)
+                if card is None:
+                    card = _DownloadCard(self.scroll_frame, job, self)
+                    self._cards[job.id] = card
+                else:
+                    card.update_from_job(job)
+                card.grid(row=row_idx, column=0, sticky="ew", padx=4, pady=5)
+
+        self._check_clipboard()
+        self.root.after(300, self._refresh_ui)
+
+
+def main() -> int:
+    root = ctk.CTk()
+    PyDMApp(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
