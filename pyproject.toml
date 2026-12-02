@@ -1,7 +1,7 @@
 [project]
-name = "pydm"
+name = "ultraget"
 version = "0.1.0"
-description = "A multi-connection segmented download manager in Python (Phase 1 MVP)"
+description = "UltraGet - Multi-connection segmented HTTP & streaming media download manager"
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
@@ -11,8 +11,8 @@ dependencies = [
 ]
 
 [project.scripts]
-pydm = "pydm.cli:main"
-pydm-gui = "pydm.gui:main"
+ultraget = "pydm.cli:main"
+ultraget-gui = "pydm.gui:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

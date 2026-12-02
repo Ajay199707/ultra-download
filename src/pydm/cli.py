@@ -29,8 +29,8 @@ from .server import serve_daemon
 
 def _build_download_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="pydm",
-        description="Multi-connection segmented HTTP & streaming media download manager.",
+        prog="ultraget",
+        description="UltraGet - Multi-connection segmented HTTP & streaming media download manager.",
     )
     parser.add_argument(
         "target",
@@ -178,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     if raw_argv and raw_argv[0] == "serve":
         s_args = _build_serve_parser().parse_args(raw_argv[1:])
         queue = DownloadQueue(download_dir=s_args.dir)
-        console.print(f"[green]PyDM daemon listening on http://{s_args.host}:{s_args.port}[/green]")
+        console.print(f"[green]UltraGet daemon listening on http://{s_args.host}:{s_args.port}[/green]")
         try:
             asyncio.run(serve_daemon(queue=queue, host=s_args.host, port=s_args.port, api_token=s_args.token))
         except KeyboardInterrupt:

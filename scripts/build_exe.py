@@ -15,6 +15,8 @@ def main() -> int:
 
     root = Path(__file__).resolve().parent.parent
     entry = root / "scripts" / "launcher_gui.py"
+    ico = root / "assets" / "ultraget.ico"
+    assets_dir = root / "assets"
     cmd = [
         sys.executable,
         "-m",
@@ -27,8 +29,12 @@ def main() -> int:
         str(root / "src"),
         "--collect-all",
         "customtkinter",
+        "--add-data",
+        f"{assets_dir};assets",
+        "--icon",
+        str(ico),
         "--name",
-        "PyDM",
+        "UltraGet",
         str(entry),
     ]
     print("Running:", " ".join(cmd))

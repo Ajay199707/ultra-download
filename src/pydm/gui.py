@@ -313,8 +313,15 @@ class _DownloadCard(ctk.CTkFrame):
                 )
 
 
+def _asset_path(name: str) -> Path:
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        return Path(base) / "assets" / name
+    return Path(__file__).resolve().parents[2] / "assets" / name
+
+
 class PyDMApp:
-    """Modern CustomTkinter desktop application for PyDM."""
+    """Modern CustomTkinter desktop application for UltraGet."""
 
     def __init__(self, root: ctk.CTk, port: int = 9090) -> None:
         self.root = root
@@ -322,7 +329,20 @@ class PyDMApp:
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.root.title("PyDM — Xtreme Download Manager")
+        self.root.title("UltraGet — Segmented Download Manager")
+        ico = _asset_path("ultraget.ico")
+        if ico.exists() and sys.platform == "win32":
+            try:
+                self.root.iconbitmap(default=str(ico))
+            except Exception:
+                pass
+        png = _asset_path("ultraget.png")
+        if png.exists():
+            try:
+                self._icon_img = tk.PhotoImage(file=str(png))
+                self.root.iconphoto(True, self._icon_img)
+            except Exception:
+                pass
         self.root.geometry("1040x640")
         self.root.minsize(820, 500)
 
@@ -355,7 +375,7 @@ class PyDMApp:
         sidebar.grid_propagate(False)
         sidebar.grid_rowconfigure(8, weight=1)
 
-        logo = ctk.CTkLabel(sidebar, text="PyDM", font=ctk.CTkFont(size=24, weight="bold"), text_color=("#1d4ed8", "#38bdf8"))
+        logo = ctk.CTkLabel(sidebar, text="UltraGet", font=ctk.CTkFont(size=24, weight="bold"), text_color=("#1d4ed8", "#38bdf8"))
         logo.grid(row=0, column=0, padx=20, pady=(20, 2), sticky="w")
         sub = ctk.CTkLabel(sidebar, text="Segmented Downloader", font=ctk.CTkFont(size=12), text_color=("#475569", "#94a3b8"))
         sub.grid(row=1, column=0, padx=20, pady=(0, 16), sticky="w")

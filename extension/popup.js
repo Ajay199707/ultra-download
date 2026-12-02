@@ -8,12 +8,12 @@ async function checkDaemon() {
   try {
     const resp = await fetch(`${serverUrl}/api/health`);
     if (resp.ok) {
-      statusEl.textContent = `Connected to PyDM (${serverUrl})`;
+      statusEl.textContent = `Connected to UltraGet (${serverUrl})`;
       statusEl.style.color = "#4ade80";
       return;
     }
   } catch {}
-  statusEl.textContent = "PyDM daemon not running (run: pydm serve)";
+  statusEl.textContent = "UltraGet daemon not running (run: ultraget serve)";
   statusEl.style.color = "#f87171";
 }
 
@@ -44,7 +44,7 @@ async function loadMediaForActiveTab() {
       chrome.runtime.sendMessage(
         { type: "SEND_TO_PYDM", url: item.url, referer: tab.url },
         (res) => {
-          statusEl.textContent = res?.ok ? "Sent to PyDM!" : `Error: ${res?.error}`;
+          statusEl.textContent = res?.ok ? "Sent to UltraGet!" : `Error: ${res?.error}`;
         }
       );
     };
@@ -59,7 +59,7 @@ document.getElementById("sendManual").onclick = () => {
   const url = manualUrlEl.value.trim();
   if (!url) return;
   chrome.runtime.sendMessage({ type: "SEND_TO_PYDM", url }, (res) => {
-    statusEl.textContent = res?.ok ? "Sent to PyDM!" : `Error: ${res?.error}`;
+    statusEl.textContent = res?.ok ? "Sent to UltraGet!" : `Error: ${res?.error}`;
     if (res?.ok) manualUrlEl.value = "";
   });
 };
