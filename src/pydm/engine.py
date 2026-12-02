@@ -296,11 +296,16 @@ async def download_file(
                         on_progress(-1, already_done, probe.total_size)
             else:
                 segments = compute_segments(probe.total_size, cfg.connections, cfg.min_segment_size)
-                with open(temp_dest, "wb") as fh:
-                    fh.truncate(probe.total_size)
 
             if on_segments:
                 on_segments(segments)
+
+            if not resumed:
+                def _preallocate() -> None:
+                    with open(temp_dest, "wb") as fh:
+                        fh.truncate(probe.total_size)
+
+                await asyncio.to_thread(_preallocate)
 
             file_lock = asyncio.Lock()
             stop_saver = asyncio.Event()

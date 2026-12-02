@@ -34,6 +34,7 @@ class DownloadJob:
     error: Optional[str] = None
     created_at: float = field(default_factory=time.time)
     live_segments: list[Segment] = field(default_factory=list, repr=False)
+    is_single_stream: Optional[bool] = field(default=None, repr=False)
 
     def segments_info(self) -> list[dict]:
         return [
@@ -251,6 +252,7 @@ class DownloadQueue:
 
         def on_segments(segments: list[Segment]) -> None:
             job.live_segments = segments
+            job.is_single_stream = len(segments) == 0
             if self.on_update:
                 self.on_update(job)
 

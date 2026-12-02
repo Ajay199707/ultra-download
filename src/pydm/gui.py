@@ -79,6 +79,7 @@ class _DownloadCard(ctk.CTkFrame):
         self._last_status: Optional[str] = None
         self._segments_expanded = False
         self._seg_rows: list[tuple[ctk.CTkLabel, ctk.CTkProgressBar, ctk.CTkLabel]] = []
+        self._empty_seg_msg: Optional[str] = None
 
         self.grid_columnconfigure(0, weight=1)
 
@@ -213,17 +214,21 @@ class _DownloadCard(ctk.CTkFrame):
                 fill_color = "#22c55e" if seg["completed"] else "#38bdf8"
                 c.create_rectangle(x0, 0, x0 + seg_w * frac, h, fill=fill_color, outline="")
 
-    def _update_segment_rows(self, segs: list[dict], status: str = "") -> None:
+    def _update_segment_rows(self, segs: list[dict], status: str = "", is_single_stream: Optional[bool] = None) -> None:
         if not segs:
-            if len(self._seg_rows) != 0 or not self.segments_panel.winfo_children():
+            if status == "downloading":
+                msg = (
+                    "Single-stream mode (1 connection — server does not support byte ranges)."
+                    if is_single_stream is True
+                    else "Probing server and preparing parallel segments..."
+                )
+            else:
+                msg = "No active segment data (paused or completed)."
+            if self._empty_seg_msg != msg or not self.segments_panel.winfo_children():
+                self._empty_seg_msg = msg
                 for child in self.segments_panel.winfo_children():
                     child.destroy()
                 self._seg_rows.clear()
-                msg = (
-                    "Single-stream mode (1 connection — server does not support byte ranges)."
-                    if status == "downloading"
-                    else "No active segment data (paused or completed)."
-                )
                 ctk.CTkLabel(
                     self.segments_panel,
                     text=msg,
@@ -231,6 +236,8 @@ class _DownloadCard(ctk.CTkFrame):
                     text_color=("#475569", "#94a3b8"),
                 ).pack(padx=12, pady=8, anchor="w")
             return
+
+        self._empty_seg_msg = None
 
         if len(self._seg_rows) != len(segs):
             for child in self.segments_panel.winfo_children():
@@ -273,7 +280,7 @@ class _DownloadCard(ctk.CTkFrame):
         segs = job.segments_info()
         self._draw_segment_strip(segs)
         if self._segments_expanded:
-            self._update_segment_rows(segs, job.status)
+            self._update_segment_rows(segs, job.status, job.is_single_stream)
 
         size_part = f"{_fmt_bytes(job.downloaded_bytes)} / {_fmt_bytes(job.total_bytes)}"
         if job.status == "downloading":
