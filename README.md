@@ -9,7 +9,15 @@ A modern, multi-connection segmented HTTP & streaming media download manager in 
 - **Local IPC & Browser Extension:** `aiohttp` REST daemon (`ultraget serve`) + Manifest V3 Chrome/Edge extension (`extension/`) for media sniffing and download interception with cookies/referer.
 - **Modern Desktop GUI & `.exe`:** CustomTkinter dark/light UI (`ultraget gui` / `ultraget-gui`) with live speed graph, per-segment progress bars, clipboard watcher, and `UltraGet.exe` PyInstaller packaging.
 
-## Setup
+## Quick Install (Windows — No Python Required)
+
+Run in PowerShell to download `UltraGet.exe`, create a Desktop shortcut, and launch:
+
+```powershell
+irm https://raw.githubusercontent.com/Ajay199707/ultra-download/main/install.ps1 | iex
+```
+
+## Setup (From Source)
 
 ```powershell
 python -m venv .venv
