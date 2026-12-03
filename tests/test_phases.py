@@ -14,7 +14,7 @@ from pathlib import Path
 from aiohttp.test_utils import AioHTTPTestCase
 
 from pydm.engine import DownloadPaused, download_file
-from pydm.gui import _fmt_bytes
+from pydm.gui import _fmt_bytes, _fmt_duration
 from pydm.media import is_stream_url, parse_hls_playlist
 from pydm.models import DownloadConfig
 from pydm.queue import DownloadQueue
@@ -154,6 +154,8 @@ seg1.ts
     def test_gui_helpers(self) -> None:
         self.assertEqual(_fmt_bytes(1024), "1.0 KiB")
         self.assertEqual(_fmt_bytes(None), "—")
+        self.assertEqual(_fmt_duration(4.25), "4.2s")
+        self.assertEqual(_fmt_duration(95.0), "1m 35s")
 
 
 class ServerApiTests(AioHTTPTestCase):

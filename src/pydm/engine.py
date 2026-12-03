@@ -303,12 +303,23 @@ def _retry_replace(src: Path, dst: Path, retries: int = 8, delay: float = 0.25) 
             time.sleep(delay)
 
 
-def _merge_segment_parts(dest: Path, temp_dest: Path, segments: list[Segment]) -> None:
+def _merge_segment_parts(
+    dest: Path,
+    temp_dest: Path,
+    segments: list[Segment],
+    total_size: int = 0,
+    on_merge_progress: Optional[Callable[[int, int], None]] = None,
+) -> None:
     """Combine .part.<index> files sequentially into dest, freeing each part immediately."""
     part0 = _segment_part_path(dest, segments[0].index)
     if part0.exists():
         _retry_replace(part0, temp_dest)
+    merged = temp_dest.stat().st_size if temp_dest.exists() else 0
+    if on_merge_progress and total_size > 0:
+        on_merge_progress(merged, total_size)
+
     if len(segments) > 1:
+        last_notify = time.monotonic()
         with open(temp_dest, "ab") as out_fh:
             for seg in segments[1:]:
                 p = _segment_part_path(dest, seg.index)
@@ -317,11 +328,18 @@ def _merge_segment_parts(dest: Path, temp_dest: Path, segments: list[Segment]) -
                 with open(p, "rb") as in_fh:
                     while buf := in_fh.read(4 * 1024 * 1024):
                         out_fh.write(buf)
+                        merged += len(buf)
+                        now = time.monotonic()
+                        if on_merge_progress and total_size > 0 and (now - last_notify >= 0.15):
+                            on_merge_progress(merged, total_size)
+                            last_notify = now
                 try:
                     p.unlink(missing_ok=True)
                 except PermissionError:
                     pass
     _retry_replace(temp_dest, dest)
+    if on_merge_progress and total_size > 0:
+        on_merge_progress(total_size, total_size)
 
 
 async def download_file(
@@ -332,6 +350,7 @@ async def download_file(
     on_probe: Optional[Callable[[ProbeResult], None]] = None,
     on_segments: Optional[Callable[[list[Segment]], None]] = None,
     on_progress: Optional[ProgressCallback] = None,
+    on_merge_progress: Optional[Callable[[int, int], None]] = None,
 ) -> DownloadResult:
     """Download a file using segmented parallel connections with resume & rate-limit support."""
     cfg = config or DownloadConfig()
@@ -430,7 +449,14 @@ async def download_file(
                 except asyncio.CancelledError:
                     pass
 
-            await asyncio.to_thread(_merge_segment_parts, dest, temp_dest, segments)
+            await asyncio.to_thread(
+                _merge_segment_parts,
+                dest,
+                temp_dest,
+                segments,
+                probe.total_size,
+                on_merge_progress,
+            )
             if meta_path.exists():
                 meta_path.unlink()
             total_written = probe.total_size

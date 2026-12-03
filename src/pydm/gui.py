@@ -44,6 +44,19 @@ def _fmt_eta(total_bytes: Optional[int], downloaded: int, speed_bps: float) -> s
     return f"{hrs}h {mins}m"
 
 
+def _fmt_duration(seconds: Optional[float]) -> str:
+    if seconds is None or seconds < 0:
+        return "—"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    total_secs = int(round(seconds))
+    mins, sec = divmod(total_secs, 60)
+    if mins < 60:
+        return f"{mins}m {sec}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins}m {sec}s"
+
+
 def _open_path(path: Path, select_in_folder: bool = False) -> None:
     if sys.platform == "win32":
         if select_in_folder and path.exists():
@@ -62,6 +75,7 @@ def _open_path(path: Path, select_in_folder: bool = False) -> None:
 
 STATUS_COLORS = {
     "downloading": ("#2563eb", "#3b82f6"),
+    "merging": ("#7c3aed", "#8b5cf6"),
     "queued": ("#64748b", "#94a3b8"),
     "paused": ("#d97706", "#f59e0b"),
     "completed": ("#16a34a", "#22c55e"),
@@ -277,7 +291,10 @@ class _DownloadCard(ctk.CTkFrame):
         data = job.to_dict()
         pct = data["progress_pct"]
         self.title_lbl.configure(text=job.filename)
-        self.progress_bar.set(max(0.0, min(1.0, pct / 100.0)))
+        if job.status == "merging":
+            self.progress_bar.set(max(0.0, min(1.0, data["merge_pct"] / 100.0)))
+        else:
+            self.progress_bar.set(max(0.0, min(1.0, pct / 100.0)))
 
         segs = job.segments_info()
         self._draw_segment_strip(segs)
@@ -288,6 +305,14 @@ class _DownloadCard(ctk.CTkFrame):
         if job.status == "downloading":
             eta = _fmt_eta(job.total_bytes, job.downloaded_bytes, job.speed_bps)
             meta = f"{pct:.1f}%  •  {size_part}  •  {_fmt_bytes(job.speed_bps)}/s  •  ETA {eta}"
+        elif job.status == "merging":
+            meta = f"Merging parts... {data['merge_pct']:.1f}%  •  {_fmt_bytes(job.total_bytes)}"
+        elif job.status == "completed":
+            if job.elapsed_seconds is not None and job.elapsed_seconds > 0 and job.total_bytes:
+                avg_bps = job.total_bytes / job.elapsed_seconds
+                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}  •  Done in {_fmt_duration(job.elapsed_seconds)} ({_fmt_bytes(avg_bps)}/s avg)"
+            else:
+                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}"
         elif job.status == "failed" and job.error:
             err_short = job.error if len(job.error) <= 75 else job.error[:72] + "..."
             meta = f"{pct:.1f}%  •  {size_part}  •  {err_short}"
@@ -300,9 +325,16 @@ class _DownloadCard(ctk.CTkFrame):
             color = STATUS_COLORS.get(job.status, ("#64748b", "#64748b"))
             self.status_badge.configure(text=job.status.upper(), fg_color=color)
 
-            if job.status in ("downloading", "queued"):
+            if job.status == "merging":
+                self.primary_btn.configure(
+                    text="Merging",
+                    state="disabled",
+                    fg_color=("#7c3aed", "#6d28d9"),
+                )
+            elif job.status in ("downloading", "queued"):
                 self.primary_btn.configure(
                     text="Pause",
+                    state="normal",
                     fg_color=("#d97706", "#b45309"),
                     hover_color=("#b45309", "#92400e"),
                     command=lambda: self.app.pause_job(self.job_id),
@@ -310,6 +342,7 @@ class _DownloadCard(ctk.CTkFrame):
             elif job.status in ("paused", "failed"):
                 self.primary_btn.configure(
                     text="Resume",
+                    state="normal",
                     fg_color=("#2563eb", "#1d4ed8"),
                     hover_color=("#1d4ed8", "#1e40af"),
                     command=lambda: self.app.resume_job(self.job_id),
@@ -317,6 +350,7 @@ class _DownloadCard(ctk.CTkFrame):
             else:  # completed
                 self.primary_btn.configure(
                     text="Open",
+                    state="normal",
                     fg_color=("#16a34a", "#15803d"),
                     hover_color=("#15803d", "#166534"),
                     command=lambda p=Path(job.output_path): _open_path(p, select_in_folder=False),
@@ -641,13 +675,21 @@ class PyDMApp:
 
     def _refresh_ui(self) -> None:
         jobs = self.queue.list_jobs()
-        visible = [j for j in jobs if self._filter == "all" or j.status == self._filter]
+        visible = [
+            j
+            for j in jobs
+            if self._filter == "all"
+            or j.status == self._filter
+            or (self._filter == "downloading" and j.status == "merging")
+        ]
 
         # Update sidebar counts
         counts = {"all": len(jobs), "downloading": 0, "paused": 0, "completed": 0, "failed": 0}
         total_speed = 0.0
         for j in jobs:
-            if j.status in counts:
+            if j.status == "merging":
+                counts["downloading"] += 1
+            elif j.status in counts:
                 counts[j.status] += 1
             if j.status == "downloading":
                 total_speed += j.speed_bps

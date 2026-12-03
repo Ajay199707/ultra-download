@@ -33,6 +33,8 @@ class DownloadJob:
     headers: dict[str, str] = field(default_factory=dict)
     error: Optional[str] = None
     created_at: float = field(default_factory=time.time)
+    elapsed_seconds: Optional[float] = None
+    merge_pct: float = 0.0
     live_segments: list[Segment] = field(default_factory=list, repr=False)
     is_single_stream: Optional[bool] = field(default=None, repr=False)
 
@@ -60,11 +62,13 @@ class DownloadJob:
             "total_bytes": self.total_bytes,
             "downloaded_bytes": self.downloaded_bytes,
             "progress_pct": round(pct, 1),
+            "merge_pct": round(self.merge_pct, 1),
             "speed_bps": round(self.speed_bps, 1),
             "connections": self.connections,
             "max_speed_bps": self.max_speed_bps,
             "error": self.error,
             "created_at": self.created_at,
+            "elapsed_seconds": round(self.elapsed_seconds, 2) if self.elapsed_seconds is not None else None,
         }
 
 
@@ -114,20 +118,26 @@ class DownloadQueue:
                     max_speed_bps INTEGER,
                     headers_json TEXT NOT NULL DEFAULT '{}',
                     error TEXT,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    elapsed_seconds REAL
                 )
                 """
             )
+            try:
+                conn.execute("ALTER TABLE jobs ADD COLUMN elapsed_seconds REAL")
+            except sqlite3.OperationalError:
+                pass
             conn.commit()
 
     def _load_jobs(self) -> None:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, url, output_path, filename, status, total_bytes, downloaded_bytes, "
-                "connections, max_speed_bps, headers_json, error, created_at FROM jobs ORDER BY created_at DESC"
+                "connections, max_speed_bps, headers_json, error, created_at, elapsed_seconds "
+                "FROM jobs ORDER BY created_at DESC"
             ).fetchall()
         for r in rows:
-            status = "paused" if r[4] == "downloading" else r[4]
+            status = "paused" if r[4] in ("downloading", "merging") else r[4]
             self._jobs[r[0]] = DownloadJob(
                 id=r[0],
                 url=r[1],
@@ -141,6 +151,7 @@ class DownloadQueue:
                 headers=json.loads(r[9] or "{}"),
                 error=r[10],
                 created_at=r[11],
+                elapsed_seconds=r[12],
             )
 
     def _save_job(self, job: DownloadJob) -> None:
@@ -148,8 +159,8 @@ class DownloadQueue:
             conn.execute(
                 """
                 INSERT INTO jobs (id, url, output_path, filename, status, total_bytes, downloaded_bytes,
-                                  connections, max_speed_bps, headers_json, error, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  connections, max_speed_bps, headers_json, error, created_at, elapsed_seconds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     output_path=excluded.output_path,
                     filename=excluded.filename,
@@ -159,7 +170,8 @@ class DownloadQueue:
                     connections=excluded.connections,
                     max_speed_bps=excluded.max_speed_bps,
                     headers_json=excluded.headers_json,
-                    error=excluded.error
+                    error=excluded.error,
+                    elapsed_seconds=excluded.elapsed_seconds
                 """,
                 (
                     job.id,
@@ -174,6 +186,7 @@ class DownloadQueue:
                     json.dumps(job.headers),
                     job.error,
                     job.created_at,
+                    job.elapsed_seconds,
                 ),
             )
             conn.commit()
@@ -271,6 +284,13 @@ class DownloadQueue:
                 if self.on_update:
                     self.on_update(job)
 
+        def on_merge_progress(merged: int, total: int) -> None:
+            job.status = "merging"
+            job.speed_bps = 0.0
+            job.merge_pct = min(100.0, (merged / max(1, total)) * 100.0)
+            if self.on_update:
+                self.on_update(job)
+
         cfg = DownloadConfig(
             connections=job.connections,
             max_speed_bps=job.max_speed_bps,
@@ -285,10 +305,13 @@ class DownloadQueue:
                 on_probe=on_probe,
                 on_segments=on_segments,
                 on_progress=on_progress,
+                on_merge_progress=on_merge_progress,
             )
             job.status = "completed"
             job.total_bytes = res.total_bytes
             job.downloaded_bytes = res.total_bytes
+            job.merge_pct = 100.0
+            job.elapsed_seconds = res.elapsed_seconds
             job.speed_bps = 0.0
             self._save_job(job)
         except (DownloadPaused, asyncio.CancelledError):
