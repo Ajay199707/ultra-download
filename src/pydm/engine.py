@@ -324,7 +324,7 @@ async def _periodic_state_saver(
             save_state(meta_path, state)
 
 
-def _retry_replace(src: Path, dst: Path, retries: int = 8, delay: float = 0.25) -> None:
+def _retry_replace(src: Path, dst: Path, retries: int = 20, delay: float = 0.5) -> None:
     """Rename src -> dst with retries for transient Windows Defender / Explorer locks."""
     for attempt in range(retries):
         try:
@@ -336,13 +336,22 @@ def _retry_replace(src: Path, dst: Path, retries: int = 8, delay: float = 0.25) 
             time.sleep(delay)
 
 
+def _unique_path(dest: Path) -> Path:
+    """Return a non-conflicting path like 'file (1).zip' if dest is locked."""
+    for n in range(1, 100):
+        candidate = dest.with_name(f"{dest.stem} ({n}){dest.suffix}")
+        if not candidate.exists():
+            return candidate
+    return dest
+
+
 def _merge_segment_parts(
     dest: Path,
     temp_dest: Path,
     segments: list[Segment],
     total_size: int = 0,
     on_merge_progress: Optional[Callable[[int, int], None]] = None,
-) -> None:
+) -> Path:
     """Combine .part.<index> files sequentially into dest, freeing each part immediately."""
     part0 = _segment_part_path(dest, segments[0].index)
     if part0.exists():
@@ -370,9 +379,18 @@ def _merge_segment_parts(
                     p.unlink(missing_ok=True)
                 except PermissionError:
                     pass
-    _retry_replace(temp_dest, dest)
+    final_dest = dest
+    try:
+        _retry_replace(temp_dest, dest)
+    except PermissionError:
+        if dest.exists():
+            final_dest = _unique_path(dest)
+            _retry_replace(temp_dest, final_dest)
+        else:
+            raise
     if on_merge_progress and total_size > 0:
         on_merge_progress(total_size, total_size)
+    return final_dest
 
 
 async def download_file(
@@ -482,7 +500,7 @@ async def download_file(
                 except asyncio.CancelledError:
                     pass
 
-            await asyncio.to_thread(
+            dest = await asyncio.to_thread(
                 _merge_segment_parts,
                 dest,
                 temp_dest,
