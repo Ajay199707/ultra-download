@@ -16,7 +16,7 @@ import httpx
 
 from .models import DownloadConfig, DownloadResult, ProbeResult, Segment
 from .ratelimit import TokenBucketLimiter
-from .state import DownloadState, load_state, save_state, state_path_for, verify_sha256
+from .state import DownloadState, load_state, save_state, state_path_for, temp_dir_for, verify_sha256
 
 ProgressCallback = Callable[[int, int, Optional[int]], None]
 """Callback signature: (segment_index, bytes_just_written, total_size_or_none)."""
@@ -170,8 +170,8 @@ def compute_segments(total_size: int, connections: int, min_segment_size: int) -
 
 
 def _segment_part_path(dest: Path, index: int) -> Path:
-    """Return the temporary part file path for segment index."""
-    return dest.with_name(f"{dest.name}.part.{index}")
+    """Return the temporary part file path for segment index inside .ultraget_tmp."""
+    return temp_dir_for(dest) / f"{dest.name}.part.{index}"
 
 
 def _can_resume(saved: Optional[DownloadState], probe: ProbeResult, dest: Path) -> bool:
@@ -421,7 +421,8 @@ async def download_file(
 
         dest = Path(output_path) if output_path else Path.cwd() / probe.filename
         dest.parent.mkdir(parents=True, exist_ok=True)
-        temp_dest = dest.with_suffix(dest.suffix + ".part")
+        job_tmp = temp_dir_for(dest)
+        temp_dest = job_tmp / f"{dest.name}.part"
         meta_path = state_path_for(dest)
         resumed = False
 
@@ -510,6 +511,10 @@ async def download_file(
             )
             if meta_path.exists():
                 meta_path.unlink()
+            shutil.rmtree(job_tmp, ignore_errors=True)
+            tmp_root = job_tmp.parent
+            if tmp_root.exists() and not any(tmp_root.iterdir()):
+                tmp_root.rmdir()
             total_written = probe.total_size
             segments_used = len(segments)
         else:
@@ -526,6 +531,10 @@ async def download_file(
                 total_size=probe.total_size,
             )
             temp_dest.replace(dest)
+            shutil.rmtree(job_tmp, ignore_errors=True)
+            tmp_root = job_tmp.parent
+            if tmp_root.exists() and not any(tmp_root.iterdir()):
+                tmp_root.rmdir()
             segments_used = 1
 
     sha_ok: Optional[bool] = None

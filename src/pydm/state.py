@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Optional
@@ -60,9 +62,23 @@ class DownloadState:
         return result
 
 
+def temp_dir_for(dest: Path) -> Path:
+    """Return a hidden same-drive temp directory for a download's intermediate files."""
+    key = hashlib.sha1(str(dest.resolve()).encode("utf-8", errors="ignore")).hexdigest()[:12]
+    root = dest.parent / ".ultraget_tmp"
+    job_dir = root / key
+    job_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.kernel32.SetFileAttributesW(str(root), 0x02)  # FILE_ATTRIBUTE_HIDDEN
+        except Exception:
+            pass
+    return job_dir
+
+
 def state_path_for(dest: Path) -> Path:
     """Return the sidecar metadata path for a destination file."""
-    return dest.with_suffix(dest.suffix + ".pydm.json")
+    return temp_dir_for(dest) / f"{dest.name}.pydm.json"
 
 
 def save_state(meta_path: Path, state: DownloadState) -> None:
