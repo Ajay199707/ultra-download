@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import mimetypes
 import re
 import shutil
 import time
@@ -57,6 +58,34 @@ def _parse_filename_from_cd(content_disposition: str | None) -> Optional[str]:
     return None
 
 
+_CONTENT_TYPE_EXTS = {
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "application/x-rar-compressed": ".rar",
+    "application/vnd.rar": ".rar",
+    "application/x-7z-compressed": ".7z",
+    "application/gzip": ".gz",
+    "application/x-tar": ".tar",
+    "application/pdf": ".pdf",
+    "video/mp4": ".mp4",
+    "video/x-matroska": ".mkv",
+    "video/webm": ".webm",
+    "audio/mpeg": ".mp3",
+    "application/x-iso9660-image": ".iso",
+}
+
+
+def _infer_extension(content_type: str | None) -> str:
+    if not content_type:
+        return ""
+    ctype = content_type.split(";", 1)[0].strip().lower()
+    if ctype in _CONTENT_TYPE_EXTS:
+        return _CONTENT_TYPE_EXTS[ctype]
+    if ctype == "application/octet-stream":
+        return ""
+    return mimetypes.guess_extension(ctype) or ""
+
+
 def _filename_from_url(url: str) -> str:
     """Derive a safe fallback filename from a URL."""
     parsed = urlparse(url)
@@ -106,6 +135,10 @@ async def probe_url(client: httpx.AsyncClient, url: str, headers: dict[str, str]
 
     cd_name = _parse_filename_from_cd(resp_headers.get("content-disposition") if resp_headers else None)
     filename = cd_name or _filename_from_url(final_url)
+    if not cd_name and not Path(filename).suffix:
+        ext = _infer_extension(resp_headers.get("content-type") if resp_headers else None)
+        if ext:
+            filename = sanitize_filename(f"{filename}{ext}")
 
     return ProbeResult(
         url=url,
