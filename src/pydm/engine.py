@@ -135,34 +135,45 @@ def compute_segments(total_size: int, connections: int, min_segment_size: int) -
     return segments
 
 
-def _can_resume(saved: Optional[DownloadState], probe: ProbeResult, temp_dest: Path) -> bool:
-    """Verify saved state matches the remote resource and local .part file."""
-    if saved is None or not temp_dest.exists() or probe.total_size is None:
+def _segment_part_path(dest: Path, index: int) -> Path:
+    """Return the temporary part file path for segment index."""
+    return dest.with_name(f"{dest.name}.part.{index}")
+
+
+def _can_resume(saved: Optional[DownloadState], probe: ProbeResult, dest: Path) -> bool:
+    """Verify saved state matches the remote resource and local .part.<index> files."""
+    if saved is None or probe.total_size is None:
         return False
     if saved.total_size != probe.total_size:
-        return False
-    if temp_dest.stat().st_size != probe.total_size:
         return False
     if saved.etag and probe.etag and saved.etag != probe.etag:
         return False
     if saved.last_modified and probe.last_modified and saved.last_modified != probe.last_modified:
         return False
-    return len(saved.segments) > 0
+    if not saved.segments:
+        return False
+    # Ensure every segment with downloaded bytes has its .part.<index> file intact
+    for s in saved.segments:
+        downloaded = s["current"] - s["start"]
+        if downloaded > 0:
+            part = _segment_part_path(dest, s["index"])
+            if not part.exists() or part.stat().st_size < downloaded:
+                return False
+    return True
 
 
 async def _download_segment(
     client: httpx.AsyncClient,
     url: str,
     segment: Segment,
-    fh,
-    file_lock: asyncio.Lock,
+    part_path: Path,
     config: DownloadConfig,
     limiter: Optional[TokenBucketLimiter] = None,
     cancel_event: Optional[asyncio.Event] = None,
     on_progress: Optional[ProgressCallback] = None,
     total_size: Optional[int] = None,
 ) -> None:
-    """Download a single byte-range segment with retry/backoff, rate limit, and pause support."""
+    """Download a single byte-range segment to its own .part.<index> file."""
     if segment.completed or segment.current > segment.end:
         segment.completed = True
         return
@@ -183,29 +194,30 @@ async def _download_segment(
                 if resp.status_code not in (200, 206):
                     resp.raise_for_status()
 
-                async for chunk in resp.aiter_bytes(chunk_size=config.chunk_size):
-                    if cancel_event and cancel_event.is_set():
-                        raise DownloadPaused()
-                    if not chunk:
-                        continue
-                    remaining = segment.end - segment.current + 1
-                    if len(chunk) > remaining:
-                        chunk = chunk[:remaining]
+                mode = "r+b" if part_path.exists() else "wb"
+                with open(part_path, mode) as fh:
+                    fh.seek(segment.downloaded_bytes)
+                    fh.truncate(segment.downloaded_bytes)
+                    async for chunk in resp.aiter_bytes(chunk_size=config.chunk_size):
+                        if cancel_event and cancel_event.is_set():
+                            raise DownloadPaused()
+                        if not chunk:
+                            continue
+                        remaining = segment.end - segment.current + 1
+                        if len(chunk) > remaining:
+                            chunk = chunk[:remaining]
 
-                    if limiter:
-                        await limiter.acquire(len(chunk))
+                        if limiter:
+                            await limiter.acquire(len(chunk))
 
-                    async with file_lock:
-                        fh.seek(segment.current)
                         fh.write(chunk)
+                        written = len(chunk)
+                        segment.current += written
+                        if on_progress:
+                            on_progress(segment.index, written, total_size)
 
-                    written = len(chunk)
-                    segment.current += written
-                    if on_progress:
-                        on_progress(segment.index, written, total_size)
-
-                    if segment.current > segment.end:
-                        break
+                        if segment.current > segment.end:
+                            break
 
             segment.completed = True
             return
@@ -270,6 +282,21 @@ async def _periodic_state_saver(
             save_state(meta_path, state)
 
 
+def _merge_segment_parts(dest: Path, temp_dest: Path, segments: list[Segment]) -> None:
+    """Combine .part.<index> files sequentially into dest."""
+    part0 = _segment_part_path(dest, segments[0].index)
+    part0.replace(temp_dest)
+    if len(segments) > 1:
+        with open(temp_dest, "ab") as out_fh:
+            for seg in segments[1:]:
+                p = _segment_part_path(dest, seg.index)
+                with open(p, "rb") as in_fh:
+                    while buf := in_fh.read(4 * 1024 * 1024):
+                        out_fh.write(buf)
+                p.unlink(missing_ok=True)
+    temp_dest.replace(dest)
+
+
 async def download_file(
     url: str,
     output_path: Optional[Path] = None,
@@ -303,7 +330,7 @@ async def download_file(
 
         if probe.supports_ranges and probe.total_size and probe.total_size > 0:
             saved = load_state(meta_path)
-            if _can_resume(saved, probe, temp_dest):
+            if _can_resume(saved, probe, dest):
                 assert saved is not None
                 segments = saved.to_segments()
                 resumed = True
@@ -313,48 +340,40 @@ async def download_file(
                         on_progress(-1, already_done, probe.total_size)
             else:
                 segments = compute_segments(probe.total_size, cfg.connections, cfg.min_segment_size)
+                for seg in segments:
+                    _segment_part_path(dest, seg.index).unlink(missing_ok=True)
 
             if on_segments:
                 on_segments(segments)
 
-            if not resumed:
-                def _preallocate() -> None:
-                    with open(temp_dest, "wb") as fh:
-                        fh.truncate(probe.total_size)
-
-                await asyncio.to_thread(_preallocate)
-
-            file_lock = asyncio.Lock()
             stop_saver = asyncio.Event()
             saver_task = asyncio.create_task(_periodic_state_saver(meta_path, probe, segments, stop_saver))
 
             try:
-                with open(temp_dest, "r+b") as fh:
-                    tasks = [
-                        asyncio.create_task(
-                            _download_segment(
-                                client=client,
-                                url=probe.final_url,
-                                segment=seg,
-                                fh=fh,
-                                file_lock=file_lock,
-                                config=cfg,
-                                limiter=limiter,
-                                cancel_event=cancel_event,
-                                on_progress=on_progress,
-                                total_size=probe.total_size,
-                            )
+                tasks = [
+                    asyncio.create_task(
+                        _download_segment(
+                            client=client,
+                            url=probe.final_url,
+                            segment=seg,
+                            part_path=_segment_part_path(dest, seg.index),
+                            config=cfg,
+                            limiter=limiter,
+                            cancel_event=cancel_event,
+                            on_progress=on_progress,
+                            total_size=probe.total_size,
                         )
-                        for seg in segments
-                    ]
-                    try:
-                        await asyncio.gather(*tasks)
-                    except (DownloadPaused, asyncio.CancelledError):
-                        for t in tasks:
-                            if not t.done():
-                                t.cancel()
-                        await asyncio.gather(*tasks, return_exceptions=True)
-                        raise
+                    )
+                    for seg in segments
+                ]
+                try:
+                    await asyncio.gather(*tasks)
+                except (DownloadPaused, asyncio.CancelledError):
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
             except (DownloadPaused, asyncio.CancelledError):
                 state = DownloadState.from_segments(
                     url=probe.url,
@@ -374,7 +393,7 @@ async def download_file(
                 except asyncio.CancelledError:
                     pass
 
-            temp_dest.replace(dest)
+            await asyncio.to_thread(_merge_segment_parts, dest, temp_dest, segments)
             if meta_path.exists():
                 meta_path.unlink()
             total_written = probe.total_size
