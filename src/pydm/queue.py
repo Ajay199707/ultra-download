@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .engine import DownloadPaused, download_file, sanitize_filename
+from .kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
 from .models import DownloadConfig, ProbeResult, Segment
 
 
@@ -230,6 +231,15 @@ class DownloadQueue:
         auto_start: bool = True,
     ) -> DownloadJob:
         job_id = uuid.uuid4().hex[:10]
+        merged_headers = dict(headers or {})
+        if parse_kaggle_dataset_url(url) and "Authorization" not in merged_headers:
+            resolved = resolve_kaggle_download(url)
+            if resolved:
+                api_url, default_name, auth_headers = resolved
+                url = api_url
+                filename = filename or default_name
+                merged_headers.update(auth_headers)
+
         raw_name = filename or Path(url.split("?")[0]).name or f"download_{job_id}.bin"
         guessed_name = sanitize_filename(raw_name)
         dest = output_path or (self.download_dir / guessed_name)
@@ -242,7 +252,7 @@ class DownloadQueue:
             connections=max(1, connections),
             max_speed_bps=max_speed_bps,
             expected_sha256=(expected_sha256.strip().lower() if expected_sha256 else None),
-            headers=dict(headers or {}),
+            headers=merged_headers,
         )
         self._jobs[job_id] = job
         self._save_job(job)

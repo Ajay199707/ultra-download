@@ -20,6 +20,7 @@ from rich.progress import (
 )
 
 from .engine import DownloadPaused, download_file
+from .kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
 from .media import download_stream, is_stream_url
 from .models import DownloadConfig, ProbeResult, Segment
 from .queue import DownloadQueue
@@ -92,8 +93,18 @@ def _parse_headers(raw_headers: list[str]) -> dict[str, str]:
 
 async def _run_download(args: argparse.Namespace, console: Console) -> int:
     headers = _parse_headers(args.header)
+    target_url = args.target
+    if parse_kaggle_dataset_url(target_url):
+        resolved = resolve_kaggle_download(target_url)
+        if resolved:
+            api_url, default_name, auth_headers = resolved
+            target_url = api_url
+            headers = {**auth_headers, **headers}
+            if args.output is None:
+                args.output = Path.cwd() / default_name
+            console.print(f"[cyan]Kaggle dataset resolved:[/cyan] {default_name}")
 
-    if is_stream_url(args.target):
+    if is_stream_url(target_url):
         ext = ".mp3" if args.audio_only else ".mp4"
         dest = args.output or Path.cwd() / f"stream{ext}"
         console.print(f"[cyan]Stream detected:[/cyan] {args.target} -> {dest}")
@@ -147,7 +158,7 @@ async def _run_download(args: argparse.Namespace, console: Console) -> int:
 
     with progress:
         result = await download_file(
-            url=args.target,
+            url=target_url,
             output_path=args.output,
             config=config,
             on_probe=on_probe,

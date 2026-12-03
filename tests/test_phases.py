@@ -15,6 +15,7 @@ from aiohttp.test_utils import AioHTTPTestCase
 
 from pydm.engine import DownloadPaused, download_file
 from pydm.gui import _fmt_bytes, _fmt_duration
+from pydm.kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
 from pydm.media import is_stream_url, parse_hls_playlist
 from pydm.models import DownloadConfig
 from pydm.queue import DownloadQueue
@@ -158,6 +159,22 @@ seg1.ts
         self.assertEqual(_fmt_bytes(None), "—")
         self.assertEqual(_fmt_duration(4.25), "4.2s")
         self.assertEqual(_fmt_duration(95.0), "1m 35s")
+
+    def test_kaggle_url_resolution(self) -> None:
+        url = "https://www.kaggle.com/datasets/a2015003713/militaryaircraftdetectiondataset?resource=download"
+        self.assertEqual(
+            parse_kaggle_dataset_url(url),
+            ("a2015003713", "militaryaircraftdetectiondataset"),
+        )
+        self.assertIsNone(parse_kaggle_dataset_url("https://example.com/datasets/a/b"))
+
+        api_url, fname, headers = resolve_kaggle_download(url, creds=("alice", "secretkey"))
+        self.assertEqual(
+            api_url,
+            "https://www.kaggle.com/api/v1/datasets/download/a2015003713/militaryaircraftdetectiondataset",
+        )
+        self.assertEqual(fname, "militaryaircraftdetectiondataset.zip")
+        self.assertTrue(headers["Authorization"].startswith("Basic "))
 
 
 class ServerApiTests(AioHTTPTestCase):

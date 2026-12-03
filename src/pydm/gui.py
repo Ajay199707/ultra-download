@@ -16,6 +16,7 @@ from typing import Optional
 
 import customtkinter as ctk
 
+from .kaggle import load_kaggle_credentials, parse_kaggle_dataset_url, save_kaggle_credentials
 from .queue import DownloadJob, DownloadQueue
 from .ratelimit import parse_speed_limit
 from .server import serve_daemon
@@ -632,6 +633,10 @@ class PyDMApp:
                 )
                 return
 
+            if parse_kaggle_dataset_url(url) and not load_kaggle_credentials():
+                if not self._prompt_kaggle_credentials(dlg):
+                    return
+
             fname = name_var.get().strip() or None
             self.loop.call_soon_threadsafe(
                 lambda: self.queue.add_job(
@@ -650,6 +655,57 @@ class PyDMApp:
             side="left", padx=(0, 8)
         )
         ctk.CTkButton(btn_row, text="Start Download", command=submit).pack(side="left")
+
+    def _prompt_kaggle_credentials(self, parent) -> bool:
+        """Ask the user for Kaggle API credentials once and save to ~/.kaggle/kaggle.json."""
+        k_dlg = ctk.CTkToplevel(parent)
+        k_dlg.title("Kaggle API Token Required")
+        k_dlg.geometry("440x230")
+        k_dlg.transient(parent)
+        k_dlg.grab_set()
+        k_dlg.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            k_dlg,
+            text="Kaggle requires an API token (Kaggle → Settings → API → Create New Token).",
+            font=ctk.CTkFont(size=12),
+            wraplength=400,
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, padx=16, pady=(14, 10), sticky="w")
+
+        ctk.CTkLabel(k_dlg, text="Username:").grid(row=1, column=0, padx=16, pady=6, sticky="w")
+        u_var = ctk.StringVar()
+        u_entry = ctk.CTkEntry(k_dlg, textvariable=u_var, placeholder_text="your_kaggle_username")
+        u_entry.grid(row=1, column=1, padx=(0, 16), pady=6, sticky="ew")
+        u_entry.focus_set()
+
+        ctk.CTkLabel(k_dlg, text="API Key:").grid(row=2, column=0, padx=16, pady=6, sticky="w")
+        k_var = ctk.StringVar()
+        ctk.CTkEntry(k_dlg, textvariable=k_var, show="*", placeholder_text="kaggle API key").grid(
+            row=2, column=1, padx=(0, 16), pady=6, sticky="ew"
+        )
+
+        saved = {"ok": False}
+
+        def save_and_close() -> None:
+            u = u_var.get().strip()
+            k = k_var.get().strip()
+            if not u or not k:
+                messagebox.showerror("Missing Fields", "Enter both Username and API Key.", parent=k_dlg)
+                return
+            save_kaggle_credentials(u, k)
+            saved["ok"] = True
+            k_dlg.destroy()
+
+        row = ctk.CTkFrame(k_dlg, fg_color="transparent")
+        row.grid(row=3, column=0, columnspan=2, padx=16, pady=(14, 12), sticky="e")
+        ctk.CTkButton(row, text="Cancel", fg_color="transparent", border_width=1, command=k_dlg.destroy).pack(
+            side="left", padx=(0, 8)
+        )
+        ctk.CTkButton(row, text="Save & Download", command=save_and_close).pack(side="left")
+
+        k_dlg.wait_window()
+        return saved["ok"]
 
     def pause_job(self, job_id: str) -> None:
         self.loop.call_soon_threadsafe(lambda: self.queue.pause_job(job_id))
