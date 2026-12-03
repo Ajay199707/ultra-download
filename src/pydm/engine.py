@@ -290,10 +290,23 @@ async def _periodic_state_saver(
             save_state(meta_path, state)
 
 
+def _retry_replace(src: Path, dst: Path, retries: int = 8, delay: float = 0.25) -> None:
+    """Rename src -> dst with retries for transient Windows Defender / Explorer locks."""
+    for attempt in range(retries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay)
+
+
 def _merge_segment_parts(dest: Path, temp_dest: Path, segments: list[Segment]) -> None:
     """Combine .part.<index> files sequentially into dest."""
     part0 = _segment_part_path(dest, segments[0].index)
-    part0.replace(temp_dest)
+    _retry_replace(part0, temp_dest)
+    to_cleanup: list[Path] = []
     if len(segments) > 1:
         with open(temp_dest, "ab") as out_fh:
             for seg in segments[1:]:
@@ -301,8 +314,13 @@ def _merge_segment_parts(dest: Path, temp_dest: Path, segments: list[Segment]) -
                 with open(p, "rb") as in_fh:
                     while buf := in_fh.read(4 * 1024 * 1024):
                         out_fh.write(buf)
-                p.unlink(missing_ok=True)
-    temp_dest.replace(dest)
+                to_cleanup.append(p)
+    _retry_replace(temp_dest, dest)
+    for p in to_cleanup:
+        try:
+            p.unlink(missing_ok=True)
+        except PermissionError:
+            pass
 
 
 async def download_file(

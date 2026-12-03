@@ -10,7 +10,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from pydm.engine import compute_segments, download_file, sanitize_filename
+from unittest.mock import patch
+
+from pydm.engine import _retry_replace, compute_segments, download_file, sanitize_filename
 from pydm.models import DownloadConfig
 
 
@@ -103,6 +105,27 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(safe), 120)
         self.assertTrue(safe.endswith(".zip"))
         self.assertEqual(sanitize_filename('bad:name*?.zip'), "bad_name__.zip")
+
+    def test_retry_replace_recovers_from_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "a.part"
+            dst = Path(tmpdir) / "a.zip"
+            src.write_bytes(b"ok")
+            calls = 0
+            orig_replace = Path.replace
+
+            def flaky_replace(self_p: Path, target: Path):
+                nonlocal calls
+                calls += 1
+                if calls < 3:
+                    raise PermissionError("WinError 5 simulated lock")
+                return orig_replace(self_p, target)
+
+            with patch.object(Path, "replace", flaky_replace):
+                _retry_replace(src, dst, retries=5, delay=0.01)
+
+            self.assertEqual(calls, 3)
+            self.assertEqual(dst.read_bytes(), b"ok")
 
     async def test_segmented_download_matches_sha256(self) -> None:
         server, url = self._start_server(support_ranges=True)
