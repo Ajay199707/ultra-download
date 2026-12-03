@@ -10,7 +10,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from pydm.engine import compute_segments, download_file
+from pydm.engine import compute_segments, download_file, sanitize_filename
 from pydm.models import DownloadConfig
 
 
@@ -87,6 +87,13 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         for prev, nxt in zip(segments, segments[1:]):
             self.assertEqual(prev.end + 1, nxt.start)
         self.assertEqual(sum(s.total_bytes for s in segments), 1_000_003)
+
+    def test_sanitize_long_jwt_filename(self) -> None:
+        long_jwt = "ag1." + ("A" * 350) + ".zip"
+        safe = sanitize_filename(long_jwt)
+        self.assertLessEqual(len(safe), 120)
+        self.assertTrue(safe.endswith(".zip"))
+        self.assertEqual(sanitize_filename('bad:name*?.zip'), "bad_name__.zip")
 
     async def test_segmented_download_matches_sha256(self) -> None:
         server, url = self._start_server(support_ranges=True)

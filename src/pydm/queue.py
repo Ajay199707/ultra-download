@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from .engine import DownloadPaused, download_file
+from .engine import DownloadPaused, download_file, sanitize_filename
 from .models import DownloadConfig, ProbeResult, Segment
 
 
@@ -197,7 +197,8 @@ class DownloadQueue:
         auto_start: bool = True,
     ) -> DownloadJob:
         job_id = uuid.uuid4().hex[:10]
-        guessed_name = filename or Path(url.split("?")[0]).name or f"download_{job_id}.bin"
+        raw_name = filename or Path(url.split("?")[0]).name or f"download_{job_id}.bin"
+        guessed_name = sanitize_filename(raw_name)
         dest = output_path or (self.download_dir / guessed_name)
         job = DownloadJob(
             id=job_id,
@@ -245,9 +246,10 @@ class DownloadQueue:
 
         def on_probe(probe: ProbeResult) -> None:
             job.total_bytes = probe.total_size
-            if not job.output_path or job.filename.startswith("download_"):
-                job.filename = probe.filename
-                job.output_path = str(Path(job.output_path).parent / probe.filename)
+            safe_name = sanitize_filename(probe.filename)
+            if not job.output_path or job.filename.startswith("download_") or len(job.filename) >= 100:
+                job.filename = safe_name
+                job.output_path = str(Path(job.output_path).parent / safe_name)
             self._save_job(job)
 
         def on_segments(segments: list[Segment]) -> None:
@@ -325,6 +327,10 @@ class DownloadQueue:
         job = self._jobs.get(job_id)
         if not job or job.status not in ("paused", "failed"):
             return False
+        safe_name = sanitize_filename(job.filename)
+        if safe_name != job.filename:
+            job.filename = safe_name
+            job.output_path = str(Path(job.output_path).parent / safe_name)
         job.status = "queued"
         job.error = None
         self._save_job(job)

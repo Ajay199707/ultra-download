@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 import time
 from pathlib import Path
@@ -23,6 +24,22 @@ class DownloadPaused(Exception):
     """Raised when a download is paused or cancelled cleanly after saving state."""
 
 
+def sanitize_filename(name: str, max_len: int = 120) -> str:
+    """Sanitize a filename for Windows/POSIX and cap length well below MAX_PATH."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    if not cleaned:
+        return "download.bin"
+    if len(cleaned) <= max_len:
+        return cleaned
+
+    p = Path(cleaned)
+    ext = p.suffix if len(p.suffix) <= 16 else ""
+    digest = hashlib.sha1(cleaned.encode("utf-8", errors="ignore")).hexdigest()[:6]
+    keep = max(16, max_len - len(ext) - len(digest) - 1)
+    stem = p.stem[:keep].rstrip(" ._")
+    return f"{stem}_{digest}{ext}"
+
+
 def _parse_filename_from_cd(content_disposition: str | None) -> Optional[str]:
     """Extract a filename from a Content-Disposition header if present."""
     if not content_disposition:
@@ -30,11 +47,11 @@ def _parse_filename_from_cd(content_disposition: str | None) -> Optional[str]:
 
     match_ext = re.search(r"filename\*\s*=\s*[^']*'[^']*'(?P<name>[^;]+)", content_disposition, re.IGNORECASE)
     if match_ext:
-        return Path(unquote(match_ext.group("name").strip().strip('"'))).name
+        return sanitize_filename(Path(unquote(match_ext.group("name").strip().strip('"'))).name)
 
     match_std = re.search(r'filename\s*=\s*"?(?P<name>[^";]+)"?', content_disposition, re.IGNORECASE)
     if match_std:
-        return Path(unquote(match_std.group("name").strip())).name
+        return sanitize_filename(Path(unquote(match_std.group("name").strip())).name)
 
     return None
 
@@ -43,7 +60,7 @@ def _filename_from_url(url: str) -> str:
     """Derive a safe fallback filename from a URL."""
     parsed = urlparse(url)
     name = Path(unquote(parsed.path)).name
-    return name if name else "download.bin"
+    return sanitize_filename(name) if name else "download.bin"
 
 
 def _parse_content_range_total(content_range: str | None) -> Optional[int]:
