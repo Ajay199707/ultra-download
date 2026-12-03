@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -303,24 +304,24 @@ def _retry_replace(src: Path, dst: Path, retries: int = 8, delay: float = 0.25) 
 
 
 def _merge_segment_parts(dest: Path, temp_dest: Path, segments: list[Segment]) -> None:
-    """Combine .part.<index> files sequentially into dest."""
+    """Combine .part.<index> files sequentially into dest, freeing each part immediately."""
     part0 = _segment_part_path(dest, segments[0].index)
-    _retry_replace(part0, temp_dest)
-    to_cleanup: list[Path] = []
+    if part0.exists():
+        _retry_replace(part0, temp_dest)
     if len(segments) > 1:
         with open(temp_dest, "ab") as out_fh:
             for seg in segments[1:]:
                 p = _segment_part_path(dest, seg.index)
+                if not p.exists():
+                    continue
                 with open(p, "rb") as in_fh:
                     while buf := in_fh.read(4 * 1024 * 1024):
                         out_fh.write(buf)
-                to_cleanup.append(p)
+                try:
+                    p.unlink(missing_ok=True)
+                except PermissionError:
+                    pass
     _retry_replace(temp_dest, dest)
-    for p in to_cleanup:
-        try:
-            p.unlink(missing_ok=True)
-        except PermissionError:
-            pass
 
 
 async def download_file(
@@ -368,6 +369,16 @@ async def download_file(
                 segments = compute_segments(probe.total_size, cfg.connections, cfg.min_segment_size)
                 for seg in segments:
                     _segment_part_path(dest, seg.index).unlink(missing_ok=True)
+
+            already_on_disk = sum(s.downloaded_bytes for s in segments)
+            remaining_needed = max(0, probe.total_size - already_on_disk)
+            free_bytes = shutil.disk_usage(dest.parent).free
+            if free_bytes < remaining_needed:
+                need_gb = remaining_needed / (1024**3)
+                free_gb = free_bytes / (1024**3)
+                raise OSError(
+                    f"Not enough disk space in {dest.parent}: need {need_gb:.1f} GiB, only {free_gb:.1f} GiB free"
+                )
 
             if on_segments:
                 on_segments(segments)
