@@ -47,7 +47,7 @@ class DownloadConfig:
     connections: int = 8
     min_segment_size: int = 256 * 1024  # 256 KiB
     chunk_size: int = 64 * 1024  # 64 KiB
-    max_retries: int = 3
+    max_retries: int = 10
     timeout: float = 30.0
     max_speed_bps: Optional[int] = None
     expected_sha256: Optional[str] = None

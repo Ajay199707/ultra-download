@@ -287,7 +287,7 @@ class _DownloadCard(ctk.CTkFrame):
             eta = _fmt_eta(job.total_bytes, job.downloaded_bytes, job.speed_bps)
             meta = f"{pct:.1f}%  •  {size_part}  •  {_fmt_bytes(job.speed_bps)}/s  •  ETA {eta}"
         elif job.status == "failed" and job.error:
-            meta = f"{pct:.1f}%  •  {size_part}  •  Error: {job.error[:60]}"
+            meta = f"{pct:.1f}%  •  {size_part}  •  Error: {job.error[:110]}"
         else:
             meta = f"{pct:.1f}%  •  {size_part}"
         self.meta_lbl.configure(text=meta)

@@ -20,6 +20,7 @@ class _RangeTestHandler(BaseHTTPRequestHandler):
     payload: bytes = b""
     support_ranges: bool = True
     omit_head_accept_ranges: bool = False
+    drop_after_bytes: int = 0
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return  # Silence server logs during tests
@@ -47,6 +48,10 @@ class _RangeTestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(chunk)))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
+            if self.drop_after_bytes > 0 and len(chunk) > self.drop_after_bytes:
+                self.wfile.write(chunk[: self.drop_after_bytes])
+                self.wfile.flush()
+                return  # Simulate mid-stream CDN disconnect before Content-Length completes
             self.wfile.write(chunk)
         else:
             self.send_response(200)
@@ -62,7 +67,10 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.expected_sha256 = hashlib.sha256(self.payload).hexdigest()
 
     def _start_server(
-        self, support_ranges: bool, omit_head_accept_ranges: bool = False
+        self,
+        support_ranges: bool,
+        omit_head_accept_ranges: bool = False,
+        drop_after_bytes: int = 0,
     ) -> tuple[ThreadingHTTPServer, str]:
         handler_cls = type(
             "ConfiguredHandler",
@@ -71,6 +79,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 "payload": self.payload,
                 "support_ranges": support_ranges,
                 "omit_head_accept_ranges": omit_head_accept_ranges,
+                "drop_after_bytes": drop_after_bytes,
             },
         )
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
@@ -126,6 +135,21 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
             server.shutdown()
             server.server_close()
 
+    async def test_recovers_from_repeated_midstream_disconnects(self) -> None:
+        # Server drops every response after 64 KiB; with max_retries=1, progress resets retry budget.
+        server, url = self._start_server(support_ranges=True, drop_after_bytes=64 * 1024)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dest = Path(tmpdir) / "resilient.bin"
+                cfg = DownloadConfig(connections=4, min_segment_size=64 * 1024, max_retries=1)
+                result = await download_file(url, output_path=dest, config=cfg)
+
+                self.assertEqual(result.total_bytes, len(self.payload))
+                self.assertEqual(hashlib.sha256(dest.read_bytes()).hexdigest(), self.expected_sha256)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     async def test_single_stream_fallback_when_ranges_unsupported(self) -> None:
         server, url = self._start_server(support_ranges=False)
         try:
@@ -153,6 +177,21 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.segments_used, 8)
                 actual_sha256 = hashlib.sha256(dest.read_bytes()).hexdigest()
                 self.assertEqual(actual_sha256, self.expected_sha256)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    async def test_recovers_from_repeated_midstream_disconnects(self) -> None:
+        # Server drops every response after 64 KiB; with max_retries=1, progress resets retry budget.
+        server, url = self._start_server(support_ranges=True, drop_after_bytes=64 * 1024)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dest = Path(tmpdir) / "resilient.bin"
+                cfg = DownloadConfig(connections=4, min_segment_size=64 * 1024, max_retries=1)
+                result = await download_file(url, output_path=dest, config=cfg)
+
+                self.assertEqual(result.total_bytes, len(self.payload))
+                self.assertEqual(hashlib.sha256(dest.read_bytes()).hexdigest(), self.expected_sha256)
         finally:
             server.shutdown()
             server.server_close()

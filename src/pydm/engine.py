@@ -178,7 +178,8 @@ async def _download_segment(
         segment.completed = True
         return
 
-    for attempt in range(config.max_retries + 1):
+    attempt = 0
+    while attempt <= config.max_retries:
         if cancel_event and cancel_event.is_set():
             raise DownloadPaused()
         if segment.current > segment.end:
@@ -189,6 +190,7 @@ async def _download_segment(
             **config.headers,
             "Range": f"bytes={segment.current}-{segment.end}",
         }
+        bytes_in_attempt = 0
         try:
             async with client.stream("GET", url, headers=req_headers, follow_redirects=True) as resp:
                 if resp.status_code not in (200, 206):
@@ -212,6 +214,7 @@ async def _download_segment(
 
                         fh.write(chunk)
                         written = len(chunk)
+                        bytes_in_attempt += written
                         segment.current += written
                         if on_progress:
                             on_progress(segment.index, written, total_size)
@@ -224,11 +227,16 @@ async def _download_segment(
         except DownloadPaused:
             raise
         except (httpx.HTTPError, OSError) as exc:
-            if attempt >= config.max_retries:
+            if bytes_in_attempt > 0:
+                # Server/CDN dropped an active connection after sending data; reset retry budget.
+                attempt = 0
+            else:
+                attempt += 1
+            if attempt > config.max_retries:
                 raise RuntimeError(
                     f"Segment {segment.index} failed after {config.max_retries + 1} attempts: {exc}"
                 ) from exc
-            await asyncio.sleep(min(2**attempt, 8))
+            await asyncio.sleep(min(2**min(attempt, 4), 15))
 
 
 async def _download_single_stream(
@@ -368,13 +376,13 @@ async def download_file(
                 ]
                 try:
                     await asyncio.gather(*tasks)
-                except (DownloadPaused, asyncio.CancelledError):
+                except BaseException:
                     for t in tasks:
                         if not t.done():
                             t.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
-            except (DownloadPaused, asyncio.CancelledError):
+            except BaseException:
                 state = DownloadState.from_segments(
                     url=probe.url,
                     final_url=probe.final_url,
