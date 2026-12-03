@@ -35,6 +35,8 @@ class DownloadJob:
     created_at: float = field(default_factory=time.time)
     elapsed_seconds: Optional[float] = None
     merge_pct: float = 0.0
+    expected_sha256: Optional[str] = None
+    sha256_verified: Optional[bool] = None
     live_segments: list[Segment] = field(default_factory=list, repr=False)
     is_single_stream: Optional[bool] = field(default=None, repr=False)
 
@@ -69,6 +71,8 @@ class DownloadJob:
             "error": self.error,
             "created_at": self.created_at,
             "elapsed_seconds": round(self.elapsed_seconds, 2) if self.elapsed_seconds is not None else None,
+            "expected_sha256": self.expected_sha256,
+            "sha256_verified": self.sha256_verified,
         }
 
 
@@ -119,21 +123,29 @@ class DownloadQueue:
                     headers_json TEXT NOT NULL DEFAULT '{}',
                     error TEXT,
                     created_at REAL NOT NULL,
-                    elapsed_seconds REAL
+                    elapsed_seconds REAL,
+                    expected_sha256 TEXT,
+                    sha256_verified INTEGER
                 )
                 """
             )
-            try:
-                conn.execute("ALTER TABLE jobs ADD COLUMN elapsed_seconds REAL")
-            except sqlite3.OperationalError:
-                pass
+            for col_sql in (
+                "ALTER TABLE jobs ADD COLUMN elapsed_seconds REAL",
+                "ALTER TABLE jobs ADD COLUMN expected_sha256 TEXT",
+                "ALTER TABLE jobs ADD COLUMN sha256_verified INTEGER",
+            ):
+                try:
+                    conn.execute(col_sql)
+                except sqlite3.OperationalError:
+                    pass
             conn.commit()
 
     def _load_jobs(self) -> None:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, url, output_path, filename, status, total_bytes, downloaded_bytes, "
-                "connections, max_speed_bps, headers_json, error, created_at, elapsed_seconds "
+                "connections, max_speed_bps, headers_json, error, created_at, elapsed_seconds, "
+                "expected_sha256, sha256_verified "
                 "FROM jobs ORDER BY created_at DESC"
             ).fetchall()
         for r in rows:
@@ -152,6 +164,8 @@ class DownloadQueue:
                 error=r[10],
                 created_at=r[11],
                 elapsed_seconds=r[12],
+                expected_sha256=r[13],
+                sha256_verified=(bool(r[14]) if r[14] is not None else None),
             )
 
     def _save_job(self, job: DownloadJob) -> None:
@@ -159,8 +173,9 @@ class DownloadQueue:
             conn.execute(
                 """
                 INSERT INTO jobs (id, url, output_path, filename, status, total_bytes, downloaded_bytes,
-                                  connections, max_speed_bps, headers_json, error, created_at, elapsed_seconds)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  connections, max_speed_bps, headers_json, error, created_at,
+                                  elapsed_seconds, expected_sha256, sha256_verified)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     output_path=excluded.output_path,
                     filename=excluded.filename,
@@ -171,7 +186,9 @@ class DownloadQueue:
                     max_speed_bps=excluded.max_speed_bps,
                     headers_json=excluded.headers_json,
                     error=excluded.error,
-                    elapsed_seconds=excluded.elapsed_seconds
+                    elapsed_seconds=excluded.elapsed_seconds,
+                    expected_sha256=excluded.expected_sha256,
+                    sha256_verified=excluded.sha256_verified
                 """,
                 (
                     job.id,
@@ -187,6 +204,8 @@ class DownloadQueue:
                     job.error,
                     job.created_at,
                     job.elapsed_seconds,
+                    job.expected_sha256,
+                    (1 if job.sha256_verified else 0) if job.sha256_verified is not None else None,
                 ),
             )
             conn.commit()
@@ -206,6 +225,7 @@ class DownloadQueue:
         output_path: Optional[Path] = None,
         connections: int = 8,
         max_speed_bps: Optional[int] = None,
+        expected_sha256: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
         auto_start: bool = True,
     ) -> DownloadJob:
@@ -221,6 +241,7 @@ class DownloadQueue:
             status="queued",
             connections=max(1, connections),
             max_speed_bps=max_speed_bps,
+            expected_sha256=(expected_sha256.strip().lower() if expected_sha256 else None),
             headers=dict(headers or {}),
         )
         self._jobs[job_id] = job
@@ -294,6 +315,7 @@ class DownloadQueue:
         cfg = DownloadConfig(
             connections=job.connections,
             max_speed_bps=job.max_speed_bps,
+            expected_sha256=job.expected_sha256,
             headers=job.headers,
         )
         try:
@@ -312,6 +334,7 @@ class DownloadQueue:
             job.downloaded_bytes = res.total_bytes
             job.merge_pct = 100.0
             job.elapsed_seconds = res.elapsed_seconds
+            job.sha256_verified = res.sha256_verified
             job.speed_bps = 0.0
             self._save_job(job)
         except (DownloadPaused, asyncio.CancelledError):

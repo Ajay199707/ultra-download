@@ -143,13 +143,15 @@ seg1.ts
         with tempfile.TemporaryDirectory() as tmpdir:
             db = Path(tmpdir) / "q.db"
             q = DownloadQueue(db_path=db, download_dir=Path(tmpdir))
-            job = q.add_job("https://example.com/test.zip", auto_start=False)
+            sample_sha = "a" * 64
+            job = q.add_job("https://example.com/test.zip", expected_sha256=sample_sha, auto_start=False)
             self.assertEqual(job.status, "queued")
 
             q2 = DownloadQueue(db_path=db, download_dir=Path(tmpdir))
             loaded = q2.get_job(job.id)
             self.assertIsNotNone(loaded)
             self.assertEqual(loaded.url, "https://example.com/test.zip")
+            self.assertEqual(loaded.expected_sha256, sample_sha)
 
     def test_gui_helpers(self) -> None:
         self.assertEqual(_fmt_bytes(1024), "1.0 KiB")

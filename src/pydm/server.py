@@ -62,12 +62,14 @@ def create_app(queue: DownloadQueue, api_token: Optional[str] = None) -> web.App
         max_speed = parse_speed_limit(body.get("max_speed"))
         connections = int(body.get("connections") or 8)
         filename = body.get("filename") or None
+        expected_sha256 = body.get("expected_sha256") or None
 
         job = q.add_job(
             url=url,
             filename=filename,
             connections=connections,
             max_speed_bps=max_speed,
+            expected_sha256=expected_sha256,
             headers=headers,
         )
         return web.json_response(job.to_dict(), status=201)

@@ -512,7 +512,7 @@ async def download_file(
 
     sha_ok: Optional[bool] = None
     if cfg.expected_sha256:
-        sha_ok = verify_sha256(dest, cfg.expected_sha256)
+        sha_ok = await asyncio.to_thread(verify_sha256, dest, cfg.expected_sha256)
         if not sha_ok:
             raise ValueError(f"SHA-256 mismatch for {dest}")
 

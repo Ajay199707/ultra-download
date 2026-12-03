@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -308,11 +309,12 @@ class _DownloadCard(ctk.CTkFrame):
         elif job.status == "merging":
             meta = f"Merging parts... {data['merge_pct']:.1f}%  •  {_fmt_bytes(job.total_bytes)}"
         elif job.status == "completed":
+            sha_badge = "  •  SHA-256 Verified" if job.sha256_verified else ""
             if job.elapsed_seconds is not None and job.elapsed_seconds > 0 and job.total_bytes:
                 avg_bps = job.total_bytes / job.elapsed_seconds
-                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}  •  Done in {_fmt_duration(job.elapsed_seconds)} ({_fmt_bytes(avg_bps)}/s avg)"
+                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}  •  Done in {_fmt_duration(job.elapsed_seconds)} ({_fmt_bytes(avg_bps)}/s avg){sha_badge}"
             else:
-                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}"
+                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}{sha_badge}"
         elif job.status == "failed" and job.error:
             err_short = job.error if len(job.error) <= 75 else job.error[:72] + "..."
             meta = f"{pct:.1f}%  •  {size_part}  •  {err_short}"
@@ -573,7 +575,7 @@ class PyDMApp:
     def _open_add_dialog(self, prefill_url: str = "") -> None:
         dlg = ctk.CTkToplevel(self.root)
         dlg.title("New Download")
-        dlg.geometry("500x280")
+        dlg.geometry("520x325")
         dlg.transient(self.root)
         dlg.grab_set()
 
@@ -603,6 +605,12 @@ class PyDMApp:
             row=3, column=1, pady=6, sticky="w"
         )
 
+        ctk.CTkLabel(dlg, text="SHA-256 (optional):").grid(row=4, column=0, padx=16, pady=6, sticky="w")
+        sha_var = ctk.StringVar(value="")
+        ctk.CTkEntry(dlg, textvariable=sha_var, placeholder_text="64-character hex checksum to verify").grid(
+            row=4, column=1, columnspan=2, padx=(0, 16), pady=6, sticky="ew"
+        )
+
         def submit() -> None:
             url = url_var.get().strip()
             if not url.startswith(("http://", "https://")):
@@ -615,14 +623,29 @@ class PyDMApp:
                 messagebox.showerror("Invalid Option", str(exc), parent=dlg)
                 return
 
+            sha_val = sha_var.get().strip().lower() or None
+            if sha_val and not re.fullmatch(r"[0-9a-f]{64}", sha_val):
+                messagebox.showerror(
+                    "Invalid SHA-256",
+                    "SHA-256 must be a 64-character hexadecimal string.",
+                    parent=dlg,
+                )
+                return
+
             fname = name_var.get().strip() or None
             self.loop.call_soon_threadsafe(
-                lambda: self.queue.add_job(url=url, filename=fname, connections=conns, max_speed_bps=max_bps)
+                lambda: self.queue.add_job(
+                    url=url,
+                    filename=fname,
+                    connections=conns,
+                    max_speed_bps=max_bps,
+                    expected_sha256=sha_val,
+                )
             )
             dlg.destroy()
 
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        btn_row.grid(row=4, column=0, columnspan=3, padx=16, pady=(20, 12), sticky="e")
+        btn_row.grid(row=5, column=0, columnspan=3, padx=16, pady=(18, 12), sticky="e")
         ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
             side="left", padx=(0, 8)
         )
