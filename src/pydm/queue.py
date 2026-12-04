@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import shutil
 import sqlite3
 import time
 import uuid
@@ -15,6 +16,7 @@ from typing import Callable, Optional
 from .engine import DownloadPaused, download_file, sanitize_filename
 from .kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
 from .models import DownloadConfig, ProbeResult, Segment
+from .state import load_state, save_state, state_path_for, temp_dir_for
 
 
 @dataclass
@@ -178,6 +180,7 @@ class DownloadQueue:
                                   elapsed_seconds, expected_sha256, sha256_verified)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
+                    url=excluded.url,
                     output_path=excluded.output_path,
                     filename=excluded.filename,
                     status=excluded.status,
@@ -393,6 +396,39 @@ class DownloadQueue:
         self._schedule_next()
         return True
 
+    def update_job_url(self, job_id: str, new_url: str, auto_resume: bool = True) -> bool:
+        """Replace an expired/changed URL on a paused or failed job while keeping .part files."""
+        job = self._jobs.get(job_id)
+        if not job or job.status not in ("paused", "failed"):
+            return False
+        resolved_url = new_url.strip()
+        if parse_kaggle_dataset_url(resolved_url):
+            resolved = resolve_kaggle_download(resolved_url)
+            if resolved:
+                api_url, _default_name, auth_headers = resolved
+                resolved_url = api_url
+                job.headers.update(auth_headers)
+
+        job.url = resolved_url
+        job.error = None
+        meta_path = state_path_for(Path(job.output_path))
+        saved = load_state(meta_path)
+        if saved is not None:
+            saved.url = resolved_url
+            saved.final_url = resolved_url
+            save_state(meta_path, saved)
+        self._save_job(job)
+        if auto_resume:
+            return self.resume_job(job_id)
+        return True
+
+    def pause_all(self) -> int:
+        count = 0
+        for job in list(self._jobs.values()):
+            if job.status in ("downloading", "queued") and self.pause_job(job.id):
+                count += 1
+        return count
+
     def remove_job(self, job_id: str) -> bool:
         job = self._jobs.pop(job_id, None)
         if not job:
@@ -400,6 +436,11 @@ class DownloadQueue:
         ev = self._cancel_events.get(job_id)
         if ev:
             ev.set()
+        if job.status != "completed":
+            job_tmp = temp_dir_for(Path(job.output_path))
+            shutil.rmtree(job_tmp, ignore_errors=True)
+            if job_tmp.parent.exists() and not any(job_tmp.parent.iterdir()):
+                job_tmp.parent.rmdir()
         with self._connect() as conn:
             conn.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
             conn.commit()

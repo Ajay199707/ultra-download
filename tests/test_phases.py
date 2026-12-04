@@ -154,6 +154,12 @@ seg1.ts
             self.assertEqual(loaded.url, "https://example.com/test.zip")
             self.assertEqual(loaded.expected_sha256, sample_sha)
 
+            # Test Update URL on paused job
+            q2.pause_job(job.id)
+            self.assertTrue(q2.update_job_url(job.id, "https://cdn2.example.com/fresh.zip", auto_resume=False))
+            q3 = DownloadQueue(db_path=db, download_dir=Path(tmpdir))
+            self.assertEqual(q3.get_job(job.id).url, "https://cdn2.example.com/fresh.zip")
+
     def test_gui_helpers(self) -> None:
         self.assertEqual(_fmt_bytes(1024), "1.0 KiB")
         self.assertEqual(_fmt_bytes(None), "—")

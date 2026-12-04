@@ -15,6 +15,12 @@ from tkinter import filedialog, messagebox
 from typing import Optional
 
 import customtkinter as ctk
+from PIL import Image, ImageDraw
+
+try:
+    import pystray
+except Exception:  # pragma: no cover
+    pystray = None
 
 from .kaggle import load_kaggle_credentials, parse_kaggle_dataset_url, save_kaggle_credentials
 from .queue import DownloadJob, DownloadQueue
@@ -166,6 +172,19 @@ class _DownloadCard(ctk.CTkFrame):
             self.btn_box, width=76, height=26, corner_radius=6, font=ctk.CTkFont(size=12, weight="bold")
         )
         self.primary_btn.pack(side="left", padx=(0, 6))
+
+        self.url_btn = ctk.CTkButton(
+            self.btn_box,
+            text="Update URL",
+            width=84,
+            height=26,
+            corner_radius=6,
+            fg_color=("#e2e8f0", "#334155"),
+            hover_color=("#cbd5e1", "#475569"),
+            text_color=("#0f172a", "#f8fafc"),
+            font=ctk.CTkFont(size=12),
+            command=lambda: self.app.open_update_url_dialog(self.job_id),
+        )
 
         self.folder_btn = ctk.CTkButton(
             self.btn_box,
@@ -329,12 +348,14 @@ class _DownloadCard(ctk.CTkFrame):
             self.status_badge.configure(text=job.status.upper(), fg_color=color)
 
             if job.status == "merging":
+                self.url_btn.pack_forget()
                 self.primary_btn.configure(
                     text="Merging",
                     state="disabled",
                     fg_color=("#7c3aed", "#6d28d9"),
                 )
             elif job.status in ("downloading", "queued"):
+                self.url_btn.pack_forget()
                 self.primary_btn.configure(
                     text="Pause",
                     state="normal",
@@ -343,6 +364,7 @@ class _DownloadCard(ctk.CTkFrame):
                     command=lambda: self.app.pause_job(self.job_id),
                 )
             elif job.status in ("paused", "failed"):
+                self.url_btn.pack(side="left", padx=(0, 6), before=self.folder_btn)
                 self.primary_btn.configure(
                     text="Resume",
                     state="normal",
@@ -351,6 +373,7 @@ class _DownloadCard(ctk.CTkFrame):
                     command=lambda: self.app.resume_job(self.job_id),
                 )
             else:  # completed
+                self.url_btn.pack_forget()
                 self.primary_btn.configure(
                     text="Open",
                     state="normal",
@@ -403,8 +426,17 @@ class PyDMApp:
         self._speed_history: deque[float] = deque([0.0] * 60, maxlen=60)
         self._last_clipboard: str = ""
         self._watch_clipboard = ctk.BooleanVar(value=False)
+        self._auto_action = ctk.StringVar(value="Off")
+        self._had_active = False
+        self._notified_completed: set[str] = {
+            j.id for j in self.queue.list_jobs() if j.status == "completed"
+        }
+        self._tray_icon = None
+        self._tray_hint_shown = False
 
         self._build_ui()
+        self._start_tray()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._refresh_ui()
 
     def _run_async_loop(self) -> None:
@@ -420,7 +452,7 @@ class PyDMApp:
         sidebar = ctk.CTkFrame(self.root, width=220, corner_radius=0, fg_color=("#e2e8f0", "#0f172a"))
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
-        sidebar.grid_rowconfigure(8, weight=1)
+        sidebar.grid_rowconfigure(9, weight=1)
 
         logo = ctk.CTkLabel(sidebar, text="UltraGet", font=ctk.CTkFont(size=24, weight="bold"), text_color=("#1d4ed8", "#38bdf8"))
         logo.grid(row=0, column=0, padx=20, pady=(20, 2), sticky="w")
@@ -435,7 +467,20 @@ class PyDMApp:
             font=ctk.CTkFont(size=14, weight="bold"),
             command=lambda: self._open_add_dialog(),
         )
-        add_btn.grid(row=2, column=0, padx=16, pady=(0, 16), sticky="ew")
+        add_btn.grid(row=2, column=0, padx=16, pady=(0, 6), sticky="ew")
+
+        batch_btn = ctk.CTkButton(
+            sidebar,
+            text="+  Batch URLs",
+            height=32,
+            corner_radius=8,
+            fg_color=("#cbd5e1", "#1e293b"),
+            hover_color=("#94a3b8", "#334155"),
+            text_color=("#0f172a", "#e2e8f0"),
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._open_batch_dialog,
+        )
+        batch_btn.grid(row=3, column=0, padx=16, pady=(0, 14), sticky="ew")
 
         self._filter_btns: dict[str, ctk.CTkButton] = {}
         filters = [
@@ -445,7 +490,7 @@ class PyDMApp:
             ("completed", "Completed"),
             ("failed", "Failed"),
         ]
-        for idx, (key, label) in enumerate(filters, start=3):
+        for idx, (key, label) in enumerate(filters, start=4):
             btn = ctk.CTkButton(
                 sidebar,
                 text=label,
@@ -462,7 +507,16 @@ class PyDMApp:
 
         # Bottom sidebar controls
         bottom_side = ctk.CTkFrame(sidebar, fg_color="transparent")
-        bottom_side.grid(row=9, column=0, padx=16, pady=16, sticky="sew")
+        bottom_side.grid(row=10, column=0, padx=16, pady=16, sticky="sew")
+
+        ctk.CTkLabel(bottom_side, text="On Queue Finish:", font=ctk.CTkFont(size=11)).pack(anchor="w")
+        ctk.CTkOptionMenu(
+            bottom_side,
+            values=["Off", "Sleep PC", "Shut Down PC"],
+            variable=self._auto_action,
+            height=28,
+            font=ctk.CTkFont(size=12),
+        ).pack(fill="x", pady=(2, 10))
 
         clip_sw = ctk.CTkSwitch(
             bottom_side,
@@ -716,6 +770,204 @@ class PyDMApp:
     def remove_job(self, job_id: str) -> None:
         self.loop.call_soon_threadsafe(lambda: self.queue.remove_job(job_id))
 
+    def open_update_url_dialog(self, job_id: str) -> None:
+        job = self.queue.get_job(job_id)
+        if not job:
+            return
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("Update Expired URL")
+        dlg.geometry("520x185")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            dlg,
+            text=f"File: {job.filename}",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, columnspan=2, padx=16, pady=(14, 6), sticky="w")
+
+        ctk.CTkLabel(dlg, text="New URL:").grid(row=1, column=0, padx=16, pady=6, sticky="w")
+        url_var = ctk.StringVar(value=job.url)
+        entry = ctk.CTkEntry(dlg, textvariable=url_var)
+        entry.grid(row=1, column=1, padx=(0, 16), pady=6, sticky="ew")
+        entry.focus_set()
+        entry.select_range(0, tk.END)
+
+        def save_and_resume() -> None:
+            new_url = url_var.get().strip()
+            if not new_url.startswith(("http://", "https://")):
+                messagebox.showerror("Invalid URL", "Please enter a valid http(s) URL.", parent=dlg)
+                return
+            if parse_kaggle_dataset_url(new_url) and not load_kaggle_credentials():
+                if not self._prompt_kaggle_credentials(dlg):
+                    return
+            self.loop.call_soon_threadsafe(lambda: self.queue.update_job_url(job_id, new_url, auto_resume=True))
+            dlg.destroy()
+
+        row = ctk.CTkFrame(dlg, fg_color="transparent")
+        row.grid(row=2, column=0, columnspan=2, padx=16, pady=(16, 12), sticky="e")
+        ctk.CTkButton(row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
+            side="left", padx=(0, 8)
+        )
+        ctk.CTkButton(row, text="Save & Resume", command=save_and_resume).pack(side="left")
+
+    def _open_batch_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("Batch Download (Multiple URLs)")
+        dlg.geometry("540x360")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.grid_columnconfigure(1, weight=1)
+        dlg.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(dlg, text="Paste URLs (one per line):", font=ctk.CTkFont(size=13, weight="bold")).grid(
+            row=0, column=0, columnspan=3, padx=16, pady=(14, 6), sticky="w"
+        )
+        textbox = ctk.CTkTextbox(dlg, corner_radius=8)
+        textbox.grid(row=1, column=0, columnspan=3, padx=16, pady=(0, 10), sticky="nsew")
+        textbox.focus_set()
+
+        ctk.CTkLabel(dlg, text="Connections:").grid(row=2, column=0, padx=16, pady=4, sticky="w")
+        conn_var = ctk.StringVar(value="8")
+        ctk.CTkEntry(dlg, textvariable=conn_var, width=70).grid(row=2, column=1, pady=4, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Max Speed:").grid(row=3, column=0, padx=16, pady=4, sticky="w")
+        speed_var = ctk.StringVar(value="")
+        ctk.CTkEntry(dlg, textvariable=speed_var, width=110, placeholder_text="Unlimited").grid(
+            row=3, column=1, pady=4, sticky="w"
+        )
+
+        def queue_all() -> None:
+            raw_lines = textbox.get("1.0", tk.END).splitlines()
+            urls = [ln.strip() for ln in raw_lines if ln.strip().startswith(("http://", "https://"))]
+            if not urls:
+                messagebox.showerror("No Valid URLs", "Paste at least one http(s) URL.", parent=dlg)
+                return
+            try:
+                conns = max(1, int(conn_var.get().strip() or "8"))
+                max_bps = parse_speed_limit(speed_var.get().strip() or None)
+            except ValueError as exc:
+                messagebox.showerror("Invalid Option", str(exc), parent=dlg)
+                return
+
+            if any(parse_kaggle_dataset_url(u) for u in urls) and not load_kaggle_credentials():
+                if not self._prompt_kaggle_credentials(dlg):
+                    return
+
+            def enqueue() -> None:
+                for u in urls:
+                    self.queue.add_job(url=u, connections=conns, max_speed_bps=max_bps)
+
+            self.loop.call_soon_threadsafe(enqueue)
+            dlg.destroy()
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=4, column=0, columnspan=3, padx=16, pady=(10, 14), sticky="e")
+        ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
+            side="left", padx=(0, 8)
+        )
+        ctk.CTkButton(btn_row, text="Queue All", command=queue_all).pack(side="left")
+
+    def _create_tray_image(self) -> Image.Image:
+        png = _asset_path("ultraget.png")
+        if png.exists():
+            try:
+                return Image.open(png).convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+            except Exception:
+                pass
+        img = Image.new("RGBA", (64, 64), (15, 23, 42, 255))
+        draw = ImageDraw.Draw(img)
+        draw.polygon([(34, 8), (18, 36), (30, 36), (26, 54), (46, 26), (34, 26)], fill=(56, 189, 248, 255))
+        return img
+
+    def _start_tray(self) -> None:
+        if pystray is None:
+            return
+        try:
+            menu = pystray.Menu(
+                pystray.MenuItem("Show UltraGet", lambda _icon, _item: self.root.after(0, self._show_window), default=True),
+                pystray.MenuItem("Pause All", lambda _icon, _item: self.loop.call_soon_threadsafe(self.queue.pause_all)),
+                pystray.Menu.SEPARATOR,
+                pystray.MenuItem("Exit UltraGet", lambda _icon, _item: self.root.after(0, self._quit_app)),
+            )
+            self._tray_icon = pystray.Icon("UltraGet", self._create_tray_image(), "UltraGet", menu=menu)
+            threading.Thread(target=self._tray_icon.run, daemon=True).start()
+        except Exception:
+            self._tray_icon = None
+
+    def _show_window(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def _on_close_window(self) -> None:
+        if self._tray_icon is not None:
+            self.root.withdraw()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self._notify("Running in system tray. Right-click the tray icon to exit.")
+        else:
+            self._quit_app()
+
+    def _quit_app(self) -> None:
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.stop()
+            except Exception:
+                pass
+            self._tray_icon = None
+        try:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        except Exception:
+            pass
+        self.root.destroy()
+
+    def _notify(self, message: str, title: str = "UltraGet") -> None:
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.notify(message, title)
+            except Exception:
+                pass
+
+    def _trigger_power_action(self, action: str) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title(f"Auto Action: {action}")
+        dlg.geometry("380x160")
+        dlg.attributes("-topmost", True)
+        cancelled = {"flag": False}
+        secs = {"val": 10}
+
+        lbl = ctk.CTkLabel(
+            dlg,
+            text=f"All downloads finished.\n{action} in {secs['val']} seconds...",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        lbl.pack(padx=20, pady=(22, 14))
+
+        def cancel() -> None:
+            cancelled["flag"] = True
+            dlg.destroy()
+
+        ctk.CTkButton(dlg, text="Cancel", command=cancel).pack()
+
+        def tick() -> None:
+            if cancelled["flag"]:
+                return
+            secs["val"] -= 1
+            if secs["val"] <= 0:
+                dlg.destroy()
+                if sys.platform == "win32":
+                    if action == "Shut Down PC":
+                        subprocess.Popen(["shutdown", "/s", "/t", "5"])
+                    elif action == "Sleep PC":
+                        subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+                return
+            lbl.configure(text=f"All downloads finished.\n{action} in {secs['val']} seconds...")
+            dlg.after(1000, tick)
+
+        dlg.after(1000, tick)
+
     def _rebuild_visible_cards(self) -> None:
         for card in self._cards.values():
             card.destroy()
@@ -789,6 +1041,23 @@ class PyDMApp:
             text=f"{counts['downloading']} active  •  {counts['paused']} paused  •  {counts['completed']} completed"
         )
         self._draw_speed_graph()
+
+        # Completion toast notifications
+        for j in jobs:
+            if j.status == "completed" and j.id not in self._notified_completed:
+                self._notified_completed.add(j.id)
+                self._notify(f"Completed: {j.filename}")
+
+        # Auto-action (Sleep / Shut Down) when active queue finishes
+        active_now = sum(1 for j in jobs if j.status in ("downloading", "queued", "merging"))
+        if active_now > 0:
+            self._had_active = True
+        elif self._had_active and active_now == 0:
+            self._had_active = False
+            action = self._auto_action.get()
+            if action != "Off":
+                self._auto_action.set("Off")
+                self._trigger_power_action(action)
 
         visible_ids = {j.id for j in visible}
         for jid in list(self._cards.keys()):
