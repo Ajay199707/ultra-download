@@ -92,10 +92,16 @@ STATUS_COLORS = {
 
 
 class _DownloadCard(ctk.CTkFrame):
-    """Reusable card widget representing a single download job."""
+    """Compact, modern card widget representing a single download job."""
 
     def __init__(self, master, job: DownloadJob, app: "PyDMApp") -> None:
-        super().__init__(master, corner_radius=10, fg_color=("#f8fafc", "#1e293b"), border_width=1, border_color=("#e2e8f0", "#334155"))
+        super().__init__(
+            master,
+            corner_radius=12,
+            fg_color=("#ffffff", "#131b2e"),
+            border_width=1,
+            border_color=("#e2e8f0", "#1f2a44"),
+        )
         self.job_id = job.id
         self.app = app
         self._last_status: Optional[str] = None
@@ -105,147 +111,160 @@ class _DownloadCard(ctk.CTkFrame):
 
         self.grid_columnconfigure(0, weight=1)
 
-        # Header row: filename + status pill
+        # Row 0: Filename + Status badge
         top = ctk.CTkFrame(self, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(9, 3))
         top.grid_columnconfigure(0, weight=1)
 
         self.title_lbl = ctk.CTkLabel(
-            top, text=job.filename, font=ctk.CTkFont(size=14, weight="bold"), anchor="w"
+            top,
+            text=job.filename,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            anchor="w",
         )
         self.title_lbl.grid(row=0, column=0, sticky="w")
 
         self.status_badge = ctk.CTkLabel(
             top,
             text=job.status.upper(),
-            font=ctk.CTkFont(size=11, weight="bold"),
+            font=ctk.CTkFont(size=10, weight="bold"),
             corner_radius=6,
-            padx=8,
-            pady=2,
+            padx=7,
+            pady=1,
             text_color="#ffffff",
         )
         self.status_badge.grid(row=0, column=1, sticky="e", padx=(8, 0))
 
-        # Progress bar
-        self.progress_bar = ctk.CTkProgressBar(self, height=8, corner_radius=4)
-        self.progress_bar.grid(row=1, column=0, sticky="ew", padx=14, pady=(4, 4))
+        # Row 1: Slim progress bar
+        self.progress_bar = ctk.CTkProgressBar(
+            self,
+            height=5,
+            corner_radius=3,
+            fg_color=("#e2e8f0", "#1e293b"),
+            progress_color=("#2563eb", "#38bdf8"),
+        )
+        self.progress_bar.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 3))
         self.progress_bar.set(0.0)
 
-        # Compact multi-segment visual strip (shows all parallel connections at a glance)
-        self.seg_canvas = tk.Canvas(self, height=8, bg="#0f172a", highlightthickness=0)
-        self.seg_canvas.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 6))
+        # Row 2: Compact multi-segment strip
+        self.seg_canvas = tk.Canvas(self, height=4, bg="#0d1321", highlightthickness=0)
+        self.seg_canvas.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 5))
 
-        # Bottom row: stats + action buttons
+        # Row 3: Compact metadata + pill action buttons
         bottom = ctk.CTkFrame(self, fg_color="transparent")
-        bottom.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
+        bottom.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 9))
         bottom.grid_columnconfigure(0, weight=1)
 
         self.meta_lbl = ctk.CTkLabel(
             bottom,
             text="",
-            font=ctk.CTkFont(size=12),
-            text_color=("#475569", "#94a3b8"),
+            font=ctk.CTkFont(size=11),
+            text_color=("#64748b", "#94a3b8"),
             anchor="w",
             justify="left",
-            wraplength=480,
+            wraplength=340,
         )
-        self.meta_lbl.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.meta_lbl.grid(row=0, column=0, sticky="w", padx=(0, 8))
 
         self.btn_box = ctk.CTkFrame(bottom, fg_color="transparent")
         self.btn_box.grid(row=0, column=1, sticky="e")
 
         self.seg_btn = ctk.CTkButton(
             self.btn_box,
-            text="Segments ▾",
-            width=86,
-            height=26,
+            text="Parts ▾",
+            width=62,
+            height=24,
             corner_radius=6,
-            fg_color=("#e2e8f0", "#334155"),
-            hover_color=("#cbd5e1", "#475569"),
-            text_color=("#0f172a", "#f8fafc"),
-            font=ctk.CTkFont(size=12),
+            fg_color=("#f1f5f9", "#1e293b"),
+            hover_color=("#e2e8f0", "#334155"),
+            text_color=("#334155", "#cbd5e1"),
+            font=ctk.CTkFont(size=11),
             command=self._toggle_segments,
         )
-        self.seg_btn.pack(side="left", padx=(0, 6))
+        self.seg_btn.pack(side="left", padx=(0, 4))
 
         self.primary_btn = ctk.CTkButton(
-            self.btn_box, width=76, height=26, corner_radius=6, font=ctk.CTkFont(size=12, weight="bold")
+            self.btn_box,
+            width=64,
+            height=24,
+            corner_radius=6,
+            font=ctk.CTkFont(size=11, weight="bold"),
         )
-        self.primary_btn.pack(side="left", padx=(0, 6))
+        self.primary_btn.pack(side="left", padx=(0, 4))
 
         self.url_btn = ctk.CTkButton(
             self.btn_box,
-            text="Update URL",
-            width=84,
-            height=26,
+            text="URL",
+            width=42,
+            height=24,
             corner_radius=6,
-            fg_color=("#e2e8f0", "#334155"),
-            hover_color=("#cbd5e1", "#475569"),
-            text_color=("#0f172a", "#f8fafc"),
-            font=ctk.CTkFont(size=12),
+            fg_color=("#f1f5f9", "#1e293b"),
+            hover_color=("#e2e8f0", "#334155"),
+            text_color=("#334155", "#cbd5e1"),
+            font=ctk.CTkFont(size=11),
             command=lambda: self.app.open_update_url_dialog(self.job_id),
         )
 
         self.folder_btn = ctk.CTkButton(
             self.btn_box,
             text="Folder",
-            width=64,
-            height=26,
+            width=52,
+            height=24,
             corner_radius=6,
-            fg_color=("#e2e8f0", "#334155"),
-            hover_color=("#cbd5e1", "#475569"),
-            text_color=("#0f172a", "#f8fafc"),
-            font=ctk.CTkFont(size=12),
+            fg_color=("#f1f5f9", "#1e293b"),
+            hover_color=("#e2e8f0", "#334155"),
+            text_color=("#334155", "#cbd5e1"),
+            font=ctk.CTkFont(size=11),
             command=lambda: _open_path(Path(job.output_path), select_in_folder=True),
         )
-        self.folder_btn.pack(side="left", padx=(0, 6))
+        self.folder_btn.pack(side="left", padx=(0, 4))
 
         self.remove_btn = ctk.CTkButton(
             self.btn_box,
-            text="Remove",
-            width=68,
-            height=26,
+            text="✕",
+            width=26,
+            height=24,
             corner_radius=6,
             fg_color="transparent",
             border_width=1,
-            border_color=("#cbd5e1", "#475569"),
+            border_color=("#cbd5e1", "#334155"),
             hover_color=("#fee2e2", "#7f1d1d"),
-            text_color=("#64748b", "#cbd5e1"),
-            font=ctk.CTkFont(size=12),
+            text_color=("#64748b", "#94a3b8"),
+            font=ctk.CTkFont(size=11),
             command=lambda: self.app.remove_job(self.job_id),
         )
         self.remove_btn.pack(side="left")
 
         # Collapsible per-segment breakdown panel
-        self.segments_panel = ctk.CTkFrame(self, fg_color=("#f1f5f9", "#0f172a"), corner_radius=8)
+        self.segments_panel = ctk.CTkFrame(self, fg_color=("#f8fafc", "#0d1321"), corner_radius=8)
 
         self.update_from_job(job)
 
     def _toggle_segments(self) -> None:
         self._segments_expanded = not self._segments_expanded
         if self._segments_expanded:
-            self.seg_btn.configure(text="Segments ▴")
-            self.segments_panel.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
+            self.seg_btn.configure(text="Parts ▴")
+            self.segments_panel.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 10))
         else:
-            self.seg_btn.configure(text="Segments ▾")
+            self.seg_btn.configure(text="Parts ▾")
             self.segments_panel.grid_forget()
 
     def _draw_segment_strip(self, segs: list[dict]) -> None:
         c = self.seg_canvas
         c.delete("all")
         is_dark = ctk.get_appearance_mode() == "Dark"
-        c.configure(bg="#0f172a" if is_dark else "#e2e8f0")
+        c.configure(bg="#131b2e" if is_dark else "#ffffff")
         if not segs:
             return
         w = max(c.winfo_width(), 200)
-        h = 8
+        h = 4
         n = len(segs)
         gap = 3
         seg_w = max(4.0, (w - gap * (n - 1)) / n)
         for i, seg in enumerate(segs):
             x0 = i * (seg_w + gap)
             x1 = x0 + seg_w
-            c.create_rectangle(x0, 0, x1, h, fill="#334155" if is_dark else "#cbd5e1", outline="")
+            c.create_rectangle(x0, 0, x1, h, fill="#1e293b" if is_dark else "#e2e8f0", outline="")
             frac = min(1.0, seg["downloaded"] / max(1, seg["total"]))
             if frac > 0:
                 fill_color = "#22c55e" if seg["completed"] else "#38bdf8"
@@ -399,7 +418,7 @@ class PyDMApp:
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.root.title("UltraGet — Segmented Download Manager")
+        self.root.title("UltraGet")
         ico = _asset_path("ultraget.ico")
         if ico.exists() and sys.platform == "win32":
             try:
@@ -413,8 +432,8 @@ class PyDMApp:
                 self.root.iconphoto(True, self._icon_img)
             except Exception:
                 pass
-        self.root.geometry("1040x640")
-        self.root.minsize(820, 500)
+        self.root.geometry("820x500")
+        self.root.minsize(680, 420)
 
         self.loop = asyncio.new_event_loop()
         self.queue = DownloadQueue()
@@ -449,143 +468,148 @@ class PyDMApp:
         self.root.grid_rowconfigure(0, weight=1)
 
         # --- Left Sidebar ---
-        sidebar = ctk.CTkFrame(self.root, width=220, corner_radius=0, fg_color=("#e2e8f0", "#0f172a"))
+        sidebar = ctk.CTkFrame(self.root, width=180, corner_radius=0, fg_color=("#f1f5f9", "#090d16"))
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
         sidebar.grid_rowconfigure(9, weight=1)
 
-        logo = ctk.CTkLabel(sidebar, text="UltraGet", font=ctk.CTkFont(size=24, weight="bold"), text_color=("#1d4ed8", "#38bdf8"))
-        logo.grid(row=0, column=0, padx=20, pady=(20, 2), sticky="w")
-        sub = ctk.CTkLabel(sidebar, text="Segmented Downloader", font=ctk.CTkFont(size=12), text_color=("#475569", "#94a3b8"))
-        sub.grid(row=1, column=0, padx=20, pady=(0, 16), sticky="w")
+        logo = ctk.CTkLabel(sidebar, text="UltraGet", font=ctk.CTkFont(size=20, weight="bold"), text_color=("#2563eb", "#38bdf8"))
+        logo.grid(row=0, column=0, padx=14, pady=(16, 0), sticky="w")
+        sub = ctk.CTkLabel(sidebar, text="Parallel Downloader", font=ctk.CTkFont(size=11), text_color=("#64748b", "#64748b"))
+        sub.grid(row=1, column=0, padx=14, pady=(0, 12), sticky="w")
 
         add_btn = ctk.CTkButton(
             sidebar,
             text="+  New Download",
-            height=38,
+            height=34,
             corner_radius=8,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=ctk.CTkFont(size=13, weight="bold"),
             command=lambda: self._open_add_dialog(),
         )
-        add_btn.grid(row=2, column=0, padx=16, pady=(0, 6), sticky="ew")
+        add_btn.grid(row=2, column=0, padx=12, pady=(0, 5), sticky="ew")
 
         batch_btn = ctk.CTkButton(
             sidebar,
             text="+  Batch URLs",
-            height=32,
+            height=28,
             corner_radius=8,
-            fg_color=("#cbd5e1", "#1e293b"),
-            hover_color=("#94a3b8", "#334155"),
-            text_color=("#0f172a", "#e2e8f0"),
-            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=("#e2e8f0", "#131b2e"),
+            hover_color=("#cbd5e1", "#1e293b"),
+            text_color=("#0f172a", "#cbd5e1"),
+            font=ctk.CTkFont(size=11, weight="bold"),
             command=self._open_batch_dialog,
         )
-        batch_btn.grid(row=3, column=0, padx=16, pady=(0, 14), sticky="ew")
+        batch_btn.grid(row=3, column=0, padx=12, pady=(0, 10), sticky="ew")
 
         self._filter_btns: dict[str, ctk.CTkButton] = {}
         filters = [
-            ("all", "All Downloads"),
-            ("downloading", "Downloading"),
+            ("all", "All"),
+            ("downloading", "Active"),
             ("paused", "Paused"),
-            ("completed", "Completed"),
+            ("completed", "Done"),
             ("failed", "Failed"),
         ]
         for idx, (key, label) in enumerate(filters, start=4):
             btn = ctk.CTkButton(
                 sidebar,
                 text=label,
-                height=34,
-                corner_radius=8,
+                height=30,
+                corner_radius=7,
                 anchor="w",
+                font=ctk.CTkFont(size=12),
                 fg_color="transparent",
-                text_color=("#0f172a", "#e2e8f0"),
-                hover_color=("#cbd5e1", "#1e293b"),
+                text_color=("#334155", "#cbd5e1"),
+                hover_color=("#e2e8f0", "#131b2e"),
                 command=lambda k=key: self._set_filter(k),
             )
-            btn.grid(row=idx, column=0, padx=12, pady=2, sticky="ew")
+            btn.grid(row=idx, column=0, padx=10, pady=1, sticky="ew")
             self._filter_btns[key] = btn
 
         # Bottom sidebar controls
         bottom_side = ctk.CTkFrame(sidebar, fg_color="transparent")
-        bottom_side.grid(row=10, column=0, padx=16, pady=16, sticky="sew")
+        bottom_side.grid(row=10, column=0, padx=12, pady=12, sticky="sew")
 
-        ctk.CTkLabel(bottom_side, text="On Queue Finish:", font=ctk.CTkFont(size=11)).pack(anchor="w")
+        ctk.CTkLabel(bottom_side, text="On Finish:", font=ctk.CTkFont(size=10), text_color=("#64748b", "#64748b")).pack(anchor="w")
         ctk.CTkOptionMenu(
             bottom_side,
             values=["Off", "Sleep PC", "Shut Down PC"],
             variable=self._auto_action,
-            height=28,
-            font=ctk.CTkFont(size=12),
-        ).pack(fill="x", pady=(2, 10))
+            height=26,
+            corner_radius=6,
+            fg_color=("#e2e8f0", "#131b2e"),
+            button_color=("#cbd5e1", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            font=ctk.CTkFont(size=11),
+        ).pack(fill="x", pady=(2, 8))
 
         clip_sw = ctk.CTkSwitch(
             bottom_side,
-            text="Watch Clipboard",
+            text="Clipboard",
             variable=self._watch_clipboard,
-            font=ctk.CTkFont(size=12),
+            font=ctk.CTkFont(size=11),
+            switch_width=32,
+            switch_height=16,
         )
-        clip_sw.pack(anchor="w", pady=(0, 10))
+        clip_sw.pack(anchor="w", pady=(0, 8))
 
         self.theme_btn = ctk.CTkButton(
             bottom_side,
-            text="Switch to Light Mode",
-            height=30,
+            text="Light Mode",
+            height=26,
             corner_radius=6,
-            fg_color=("#cbd5e1", "#1e293b"),
-            hover_color=("#94a3b8", "#334155"),
-            text_color=("#0f172a", "#e2e8f0"),
-            font=ctk.CTkFont(size=12),
+            fg_color=("#e2e8f0", "#131b2e"),
+            hover_color=("#cbd5e1", "#1e293b"),
+            text_color=("#0f172a", "#cbd5e1"),
+            font=ctk.CTkFont(size=11),
             command=self._toggle_theme,
         )
-        self.theme_btn.pack(fill="x", pady=(0, 10))
+        self.theme_btn.pack(fill="x", pady=(0, 5))
 
         folder_btn = ctk.CTkButton(
             bottom_side,
-            text="Change Save Folder",
-            height=30,
+            text="Save Folder",
+            height=26,
             corner_radius=6,
-            fg_color=("#cbd5e1", "#1e293b"),
-            hover_color=("#94a3b8", "#334155"),
-            text_color=("#0f172a", "#e2e8f0"),
-            font=ctk.CTkFont(size=12),
+            fg_color=("#e2e8f0", "#131b2e"),
+            hover_color=("#cbd5e1", "#1e293b"),
+            text_color=("#0f172a", "#cbd5e1"),
+            font=ctk.CTkFont(size=11),
             command=self._choose_folder,
         )
-        folder_btn.pack(fill="x", pady=(0, 8))
-
-        self.daemon_lbl = ctk.CTkLabel(
-            bottom_side,
-            text=f"● Daemon : {self.port}",
-            font=ctk.CTkFont(size=11),
-            text_color=("#16a34a", "#4ade80"),
-        )
-        self.daemon_lbl.pack(anchor="w")
+        folder_btn.pack(fill="x")
 
         # --- Main Content Area ---
-        main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=("#f1f5f9", "#0b1120"))
+        main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=("#f8fafc", "#0d1321"))
         main.grid(row=0, column=1, sticky="nsew")
         main.grid_columnconfigure(0, weight=1)
         main.grid_rowconfigure(1, weight=1)
 
         # Top Stats + Live Speed Graph
-        header = ctk.CTkFrame(main, corner_radius=10, fg_color=("#ffffff", "#111827"))
-        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(16, 10))
+        header = ctk.CTkFrame(
+            main,
+            corner_radius=12,
+            fg_color=("#ffffff", "#131b2e"),
+            border_width=1,
+            border_color=("#e2e8f0", "#1f2a44"),
+        )
+        header.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
         header.grid_columnconfigure(1, weight=1)
 
         stats_box = ctk.CTkFrame(header, fg_color="transparent")
-        stats_box.grid(row=0, column=0, padx=16, pady=12, sticky="w")
+        stats_box.grid(row=0, column=0, padx=14, pady=10, sticky="w")
 
         self.speed_lbl = ctk.CTkLabel(
-            stats_box, text="0.0 B/s", font=ctk.CTkFont(size=22, weight="bold"), text_color=("#2563eb", "#38bdf8")
+            stats_box, text="0.0 B/s", font=ctk.CTkFont(size=19, weight="bold"), text_color=("#2563eb", "#38bdf8")
         )
         self.speed_lbl.pack(anchor="w")
 
         self.summary_lbl = ctk.CTkLabel(
-            stats_box, text="0 active  •  0 completed", font=ctk.CTkFont(size=12), text_color=("#475569", "#94a3b8")
+            stats_box, text=f"0 active  •  Daemon :{self.port}", font=ctk.CTkFont(size=11), text_color=("#64748b", "#94a3b8")
         )
         self.summary_lbl.pack(anchor="w")
 
-        self.graph_canvas = tk.Canvas(header, height=54, bg="#111827", highlightthickness=0)
-        self.graph_canvas.grid(row=0, column=1, sticky="ew", padx=(8, 16), pady=12)
+        self.graph_canvas = tk.Canvas(header, height=40, bg="#131b2e", highlightthickness=0)
+        self.graph_canvas.grid(row=0, column=1, sticky="ew", padx=(8, 14), pady=10)
 
         # Scrollable Downloads List
         self.scroll_frame = ctk.CTkScrollableFrame(main, fg_color="transparent")
@@ -614,12 +638,12 @@ class PyDMApp:
         current = ctk.get_appearance_mode()
         if current == "Dark":
             ctk.set_appearance_mode("light")
-            self.theme_btn.configure(text="Switch to Dark Mode")
+            self.theme_btn.configure(text="Dark Mode")
             self.graph_canvas.configure(bg="#ffffff")
         else:
             ctk.set_appearance_mode("dark")
-            self.theme_btn.configure(text="Switch to Light Mode")
-            self.graph_canvas.configure(bg="#111827")
+            self.theme_btn.configure(text="Light Mode")
+            self.graph_canvas.configure(bg="#131b2e")
 
     def _choose_folder(self) -> None:
         chosen = filedialog.askdirectory(initialdir=str(self.queue.download_dir))
@@ -1026,10 +1050,10 @@ class PyDMApp:
                 total_speed += j.speed_bps
 
         labels = {
-            "all": "All Downloads",
-            "downloading": "Downloading",
+            "all": "All",
+            "downloading": "Active",
             "paused": "Paused",
-            "completed": "Completed",
+            "completed": "Done",
             "failed": "Failed",
         }
         for k, btn in self._filter_btns.items():
@@ -1038,7 +1062,7 @@ class PyDMApp:
         self._speed_history.append(total_speed)
         self.speed_lbl.configure(text=f"{_fmt_bytes(total_speed)}/s" if total_speed > 0 else "0.0 B/s")
         self.summary_lbl.configure(
-            text=f"{counts['downloading']} active  •  {counts['paused']} paused  •  {counts['completed']} completed"
+            text=f"{counts['downloading']} active  •  {counts['completed']} done  •  :{self.port}"
         )
         self._draw_speed_graph()
 
