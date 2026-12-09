@@ -254,5 +254,81 @@ class ServerApiTests(AioHTTPTestCase):
         self.assertEqual(deleted.status, 200)
 
 
+class Phase6FeaturesTests(unittest.TestCase):
+    def test_site_profiles_and_cookies_txt(self) -> None:
+        from pydm.profiles import match_site_headers, parse_cookies_txt
+
+        cookies_txt = (
+            "# Netscape HTTP Cookie File\n"
+            ".kaggle.com\tTRUE\t/\tTRUE\t0\tsid\tabc123\n"
+            "huggingface.co\tFALSE\t/\tTRUE\t0\thf_token\txyz\n"
+        )
+        parsed = parse_cookies_txt(cookies_txt)
+        self.assertEqual(parsed["kaggle.com"], "sid=abc123")
+        self.assertEqual(parsed["huggingface.co"], "hf_token=xyz")
+
+        profiles = {
+            "kaggle.com": {"Cookie": "sid=abc123"},
+            "api.kaggle.com": {"Authorization": "Bearer k_key"},
+        }
+        hdrs = match_site_headers("https://api.kaggle.com/v1/data.zip", profiles)
+        self.assertEqual(hdrs["Cookie"], "sid=abc123")
+        self.assertEqual(hdrs["Authorization"], "Bearer k_key")
+
+    def test_categories_and_safe_extract_zip(self) -> None:
+        import zipfile
+        from pydm.categories import categorize_filename, safe_extract_zip
+
+        self.assertEqual(categorize_filename("movie.mp4"), "Videos")
+        self.assertEqual(categorize_filename("dataset.zip"), "Archives")
+        self.assertEqual(categorize_filename("setup.exe"), "Programs")
+        self.assertIsNone(categorize_filename("noext"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            zp = Path(tmp) / "sample.zip"
+            with zipfile.ZipFile(zp, "w") as zf:
+                zf.writestr("hello.txt", "world")
+            out_dir = safe_extract_zip(zp)
+            self.assertEqual((out_dir / "hello.txt").read_text(encoding="utf-8"), "world")
+
+            bad_zp = Path(tmp) / "evil.zip"
+            with zipfile.ZipFile(bad_zp, "w") as zf:
+                zf.writestr("../escape.txt", "nope")
+            with self.assertRaises(ValueError):
+                safe_extract_zip(bad_zp)
+
+    def test_torrent_and_magnet_parsing(self) -> None:
+        from pydm.torrent import is_torrent_url, parse_magnet, parse_torrent_bytes
+
+        mag = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu%20ISO"
+        self.assertTrue(is_torrent_url(mag))
+        self.assertTrue(is_torrent_url("https://example.com/linux.torrent"))
+        self.assertFalse(is_torrent_url("https://example.com/linux.iso"))
+
+        meta = parse_magnet(mag)
+        self.assertEqual(meta["name"], "Ubuntu ISO")
+        self.assertEqual(meta["info_hash"], "0123456789abcdef0123456789abcdef01234567")
+
+        raw_tor = b"d4:infod6:lengthi1024e4:name8:test.bin12:piece lengthi16384e6:pieces0:ee"
+        tor_meta = parse_torrent_bytes(raw_tor)
+        self.assertEqual(tor_meta["name"], "test.bin")
+        self.assertEqual(tor_meta["total_size"], 1024)
+
+    def test_queue_categorize_and_duplicate(self) -> None:
+        from pydm.queue import DownloadQueue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q = DownloadQueue(
+                db_path=Path(tmp) / "q.db",
+                download_dir=Path(tmp),
+                auto_categorize=True,
+                site_profiles={"example.com": {"Authorization": "Bearer tok"}},
+            )
+            job = q.add_job("https://example.com/archive.zip", auto_start=False)
+            self.assertTrue(Path(job.output_path).parent.name == "Archives")
+            self.assertEqual(job.headers.get("Authorization"), "Bearer tok")
+            self.assertIsNotNone(q.find_duplicate("https://example.com/archive.zip"))
+
+
 if __name__ == "__main__":
     unittest.main()

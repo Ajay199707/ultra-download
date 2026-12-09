@@ -1,89 +1,82 @@
-const DEFAULT_SERVER = "http://127.0.0.1:9090";
-const MEDIA_EXTENSIONS = [".m3u8", ".mpd", ".mp4", ".webm", ".mkv", ".mp3"];
+const DAEMON_BASE = "http://127.0.0.1:9090";
 
-async function getSettings() {
-  const res = await chrome.storage.local.get({
-    serverUrl: DEFAULT_SERVER,
-    apiToken: "",
-    interceptDownloads: false,
-  });
-  return res;
+async function isDaemonOnline() {
+  try {
+    const res = await fetch(`${DAEMON_BASE}/api/health`, { method: "GET" });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
-async function getCookiesHeader(url) {
+async function getCookieHeader(url) {
   try {
     const cookies = await chrome.cookies.getAll({ url });
+    if (!cookies || cookies.length === 0) return "";
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
   } catch {
     return "";
   }
 }
 
-async function sendToPyDM(url, filename = null, referer = null) {
-  const { serverUrl, apiToken } = await getSettings();
-  const cookieHeader = await getCookiesHeader(url);
-  const headers = {};
-  if (referer) headers["Referer"] = referer;
+async function sendToUltraGet({ url, filename, referrer }) {
+  const cookieHeader = await getCookieHeader(url);
+  const headers = {
+    "User-Agent": navigator.userAgent,
+  };
+  if (referrer) headers["Referer"] = referrer;
   if (cookieHeader) headers["Cookie"] = cookieHeader;
 
-  const reqHeaders = { "Content-Type": "application/json" };
-  if (apiToken) reqHeaders["X-PyDM-Token"] = apiToken;
-
-  const resp = await fetch(`${serverUrl}/api/downloads`, {
+  const res = await fetch(`${DAEMON_BASE}/api/downloads`, {
     method: "POST",
-    headers: reqHeaders,
-    body: JSON.stringify({ url, filename, headers }),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url,
+      filename: filename || undefined,
+      headers,
+    }),
   });
-  if (!resp.ok) {
-    throw new Error(`PyDM server returned ${resp.status}`);
+  if (!res.ok) {
+    throw new Error(`Daemon responded ${res.status}`);
   }
-  return resp.json();
+  return res.json();
 }
 
-// Sniff streaming media & video URLs per tab
-chrome.webRequest.onCompleted.addListener(
-  async (details) => {
-    if (details.tabId < 0) return;
-    const lower = details.url.split("?")[0].toLowerCase();
-    const isMedia = MEDIA_EXTENSIONS.some((ext) => lower.endsWith(ext));
-    if (!isMedia) return;
-
-    const key = `media_${details.tabId}`;
-    const existing = (await chrome.storage.session.get({ [key]: [] }))[key];
-    if (!existing.some((item) => item.url === details.url)) {
-      existing.unshift({
-        url: details.url,
-        type: details.type,
-        initiator: details.initiator || "",
-        ts: Date.now(),
-      });
-      await chrome.storage.session.set({ [key]: existing.slice(0, 25) });
-      chrome.action.setBadgeText({ tabId: details.tabId, text: String(existing.length) });
-      chrome.action.setBadgeBackgroundColor({ tabId: details.tabId, color: "#2563eb" });
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  (async () => {
+    const { interceptEnabled = true } = await chrome.storage.local.get("interceptEnabled");
+    const targetUrl = item.finalUrl || item.url;
+    if (!interceptEnabled || !targetUrl || targetUrl.startsWith("blob:") || targetUrl.startsWith("data:")) {
+      suggest();
+      return;
     }
-  },
-  { urls: ["<all_urls>"] }
-);
 
-// Optional automatic download interception
-chrome.downloads.onCreated.addListener(async (item) => {
-  const { interceptDownloads } = await getSettings();
-  if (!interceptDownloads || !item.url || !item.url.startsWith("http")) return;
+    const online = await isDaemonOnline();
+    if (!online) {
+      suggest();
+      return;
+    }
 
-  try {
-    await sendToPyDM(item.url, item.filename || null, item.referrer || null);
-    await chrome.downloads.cancel(item.id);
-    await chrome.downloads.erase({ id: item.id });
-  } catch (err) {
-    console.warn("PyDM intercept failed, falling back to browser:", err);
-  }
+    try {
+      await sendToUltraGet({
+        url: targetUrl,
+        filename: item.filename ? item.filename.split(/[\\/]/).pop() : undefined,
+        referrer: item.referrer || "",
+      });
+      await chrome.downloads.cancel(item.id);
+      await chrome.downloads.erase({ id: item.id });
+    } catch {
+      suggest();
+    }
+  })();
+  return true;
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg.type === "SEND_TO_PYDM") {
-    sendToPyDM(msg.url, msg.filename, msg.referer)
-      .then((data) => sendResponse({ ok: true, data }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
+  if (msg?.type === "SEND_URL") {
+    sendToUltraGet(msg.payload)
+      .then((job) => sendResponse({ ok: true, job }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
 });

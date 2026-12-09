@@ -457,11 +457,13 @@ async def download_file(
     on_segments: Optional[Callable[[list[Segment]], None]] = None,
     on_progress: Optional[ProgressCallback] = None,
     on_merge_progress: Optional[Callable[[int, int], None]] = None,
+    limiter: Optional[TokenBucketLimiter] = None,
 ) -> DownloadResult:
     """Download a file using segmented parallel connections with resume & rate-limit support."""
     cfg = config or DownloadConfig()
     start_time = time.perf_counter()
-    limiter = TokenBucketLimiter(cfg.max_speed_bps) if cfg.max_speed_bps else None
+    if limiter is None and cfg.max_speed_bps:
+        limiter = TokenBucketLimiter(cfg.max_speed_bps)
 
     limits = httpx.Limits(
         max_connections=max(cfg.connections + 4, 16),

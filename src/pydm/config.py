@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, time as dt_time
 from pathlib import Path
 from typing import Optional
@@ -25,8 +25,13 @@ class AppSettings:
     max_concurrent: int = 3
     proxy_url: str = ""
     scheduler_enabled: bool = False
+    scheduler_mode: str = "pause_outside"  # pause_outside | bandwidth_profile
     schedule_start: str = "23:00"
     schedule_end: str = "06:00"
+    day_speed_limit: str = "2M"
+    auto_categorize: bool = False
+    auto_extract_archives: bool = False
+    site_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def resolved_download_dir(self) -> Path:
         if self.download_dir:

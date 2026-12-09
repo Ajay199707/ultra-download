@@ -13,12 +13,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from .categories import categorize_filename, safe_extract_zip
 from .config import is_within_schedule
 from .engine import DownloadPaused, download_file, sanitize_filename
 from .kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
 from .media import download_stream, is_stream_url
 from .models import DownloadConfig, ProbeResult, Segment
+from .profiles import match_site_headers
+from .ratelimit import TokenBucketLimiter
 from .state import load_state, save_state, state_path_for, temp_dir_for
+from .torrent import download_torrent, is_torrent_url, parse_magnet
 
 
 @dataclass
@@ -95,8 +99,13 @@ class DownloadQueue:
         max_concurrent: int = 3,
         proxy_url: Optional[str] = None,
         scheduler_enabled: bool = False,
+        scheduler_mode: str = "pause_outside",
         schedule_start: str = "23:00",
         schedule_end: str = "06:00",
+        day_speed_bps: Optional[int] = None,
+        auto_categorize: bool = False,
+        auto_extract_archives: bool = False,
+        site_profiles: Optional[dict[str, dict[str, str]]] = None,
         on_update: Optional[Callable[[DownloadJob], None]] = None,
     ) -> None:
         self.db_path = db_path or default_db_path()
@@ -106,13 +115,19 @@ class DownloadQueue:
         self.max_concurrent = max(1, max_concurrent)
         self.proxy_url = proxy_url or None
         self.scheduler_enabled = scheduler_enabled
+        self.scheduler_mode = scheduler_mode
         self.schedule_start = schedule_start
         self.schedule_end = schedule_end
+        self.day_speed_bps = day_speed_bps
+        self.auto_categorize = auto_categorize
+        self.auto_extract_archives = auto_extract_archives
+        self.site_profiles: dict[str, dict[str, str]] = dict(site_profiles or {})
         self.on_update = on_update
 
         self._jobs: dict[str, DownloadJob] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._cancel_events: dict[str, asyncio.Event] = {}
+        self._active_limiters: dict[str, TokenBucketLimiter] = {}
         self._init_db()
         self._load_jobs()
 
@@ -232,6 +247,27 @@ class DownloadQueue:
     def get_job(self, job_id: str) -> Optional[DownloadJob]:
         return self._jobs.get(job_id)
 
+    def find_duplicate(self, url: str, filename: Optional[str] = None) -> Optional[DownloadJob]:
+        """Return an existing job matching the same URL or destination filename."""
+        norm_url = url.strip()
+        for job in self._jobs.values():
+            if job.url.strip() == norm_url:
+                return job
+            if filename and job.filename.lower() == filename.strip().lower():
+                return job
+        return None
+
+    def _resolve_dest_path(self, filename: str, output_path: Optional[Path] = None) -> Path:
+        if output_path is not None:
+            return output_path
+        if self.auto_categorize:
+            cat = categorize_filename(filename)
+            if cat:
+                cat_dir = self.download_dir / cat
+                cat_dir.mkdir(parents=True, exist_ok=True)
+                return cat_dir / filename
+        return self.download_dir / filename
+
     def add_job(
         self,
         url: str,
@@ -244,7 +280,9 @@ class DownloadQueue:
         auto_start: bool = True,
     ) -> DownloadJob:
         job_id = uuid.uuid4().hex[:10]
-        merged_headers = dict(headers or {})
+        merged_headers = match_site_headers(url, self.site_profiles)
+        if headers:
+            merged_headers.update(headers)
         if parse_kaggle_dataset_url(url) and "Authorization" not in merged_headers:
             resolved = resolve_kaggle_download(url)
             if resolved:
@@ -253,9 +291,12 @@ class DownloadQueue:
                 filename = filename or default_name
                 merged_headers.update(auth_headers)
 
+        if is_torrent_url(url) and not filename and url.strip().lower().startswith("magnet:?"):
+            filename = parse_magnet(url)["name"]
+
         raw_name = filename or Path(url.split("?")[0]).name or f"download_{job_id}.bin"
         guessed_name = sanitize_filename(raw_name)
-        dest = output_path or (self.download_dir / guessed_name)
+        dest = self._resolve_dest_path(guessed_name, output_path)
         job = DownloadJob(
             id=job_id,
             url=url,
@@ -276,10 +317,33 @@ class DownloadQueue:
     def _active_count(self) -> int:
         return sum(1 for t in self._tasks.values() if not t.done())
 
+    def _effective_speed_bps(self, job: DownloadJob) -> Optional[int]:
+        """Compute active rate limit considering per-job cap and Day/Night bandwidth schedule."""
+        sched_bps: Optional[int] = None
+        if self.scheduler_enabled and self.scheduler_mode == "bandwidth_profile":
+            if not is_within_schedule(self.schedule_start, self.schedule_end):
+                sched_bps = self.day_speed_bps
+        if job.max_speed_bps and sched_bps:
+            return min(job.max_speed_bps, sched_bps)
+        return job.max_speed_bps or sched_bps
+
     def apply_schedule_tick(self) -> None:
-        """Start queued jobs inside the schedule window, or pause active ones outside it."""
+        """Apply schedule window: pause/resume in pause_outside mode or throttle in bandwidth_profile mode."""
         if not self.scheduler_enabled:
+            for jid, limiter in list(self._active_limiters.items()):
+                job = self._jobs.get(jid)
+                if job:
+                    limiter.set_rate(job.max_speed_bps)
             return
+
+        if self.scheduler_mode == "bandwidth_profile":
+            for jid, limiter in list(self._active_limiters.items()):
+                job = self._jobs.get(jid)
+                if job:
+                    limiter.set_rate(self._effective_speed_bps(job))
+            self._schedule_next()
+            return
+
         if is_within_schedule(self.schedule_start, self.schedule_end):
             self._schedule_next()
         else:
@@ -293,7 +357,11 @@ class DownloadQueue:
         except RuntimeError:
             return
 
-        if self.scheduler_enabled and not is_within_schedule(self.schedule_start, self.schedule_end):
+        if (
+            self.scheduler_enabled
+            and self.scheduler_mode == "pause_outside"
+            and not is_within_schedule(self.schedule_start, self.schedule_end)
+        ):
             return
 
         while self._active_count() < self.max_concurrent:
@@ -320,7 +388,9 @@ class DownloadQueue:
             safe_name = sanitize_filename(probe.filename)
             if not job.output_path or job.filename.startswith("download_") or len(job.filename) >= 100:
                 job.filename = safe_name
-                job.output_path = str(Path(job.output_path).parent / safe_name)
+                job.output_path = str(self._resolve_dest_path(safe_name))
+            elif self.auto_categorize:
+                job.output_path = str(self._resolve_dest_path(job.filename))
             self._save_job(job)
 
         def on_segments(segments: list[Segment]) -> None:
@@ -349,14 +419,46 @@ class DownloadQueue:
             if self.on_update:
                 self.on_update(job)
 
+        eff_speed = self._effective_speed_bps(job)
+        limiter = TokenBucketLimiter(eff_speed)
+        self._active_limiters[job.id] = limiter
+
         cfg = DownloadConfig(
             connections=job.connections,
-            max_speed_bps=job.max_speed_bps,
+            max_speed_bps=eff_speed,
             expected_sha256=job.expected_sha256,
             proxy_url=self.proxy_url,
             headers=job.headers,
         )
         try:
+            if is_torrent_url(job.url):
+                t0 = time.perf_counter()
+
+                def on_tor_progress(dl: int, tot: Optional[int], spd: float) -> None:
+                    job.downloaded_bytes = dl
+                    if tot:
+                        job.total_bytes = tot
+                    job.speed_bps = spd
+                    if self.on_update:
+                        self.on_update(job)
+
+                out_dir = Path(job.output_path).parent
+                res_path = await download_torrent(
+                    url=job.url,
+                    output_dir=out_dir,
+                    cancel_event=cancel_ev,
+                    max_speed_bps=eff_speed,
+                    proxy_url=self.proxy_url,
+                    on_progress=on_tor_progress,
+                )
+                job.output_path = str(res_path)
+                job.status = "completed"
+                job.merge_pct = 100.0
+                job.elapsed_seconds = time.perf_counter() - t0
+                job.speed_bps = 0.0
+                self._save_job(job)
+                return
+
             if is_stream_url(job.url):
                 out_p = Path(job.output_path)
                 if out_p.suffix.lower() in (".m3u8", ".mpd", ""):
@@ -398,7 +500,15 @@ class DownloadQueue:
                 on_segments=on_segments,
                 on_progress=on_progress,
                 on_merge_progress=on_merge_progress,
+                limiter=limiter,
             )
+            job.output_path = str(res.output_path)
+            job.filename = res.output_path.name
+            if self.auto_extract_archives and res.output_path.suffix.lower() == ".zip" and res.sha256_verified is not False:
+                try:
+                    safe_extract_zip(res.output_path)
+                except Exception as ext_exc:
+                    job.error = f"Downloaded, but auto-extract failed: {ext_exc}"
             job.status = "completed"
             job.total_bytes = res.total_bytes
             job.downloaded_bytes = res.total_bytes
@@ -419,6 +529,7 @@ class DownloadQueue:
         finally:
             self._tasks.pop(job.id, None)
             self._cancel_events.pop(job.id, None)
+            self._active_limiters.pop(job.id, None)
             self._schedule_next()
 
     def pause_job(self, job_id: str) -> bool:

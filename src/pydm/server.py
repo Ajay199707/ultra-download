@@ -52,8 +52,8 @@ def create_app(queue: DownloadQueue, api_token: Optional[str] = None) -> web.App
             return web.json_response({"error": "Invalid JSON body"}, status=400)
 
         url = (body.get("url") or "").strip()
-        if not url.startswith(("http://", "https://")):
-            return web.json_response({"error": "Valid http(s) url is required"}, status=400)
+        if not url.lower().startswith(("http://", "https://", "magnet:?")):
+            return web.json_response({"error": "Valid http(s) or magnet url is required"}, status=400)
 
         headers = dict(body.get("headers") or {})
         if body.get("cookies") and "Cookie" not in headers:

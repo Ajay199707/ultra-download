@@ -33,21 +33,33 @@ def parse_speed_limit(value: str | int | None) -> Optional[int]:
 class TokenBucketLimiter:
     """Thread/coroutine-safe async token-bucket rate limiter in bytes per second."""
 
-    def __init__(self, rate_bps: int) -> None:
-        if rate_bps <= 0:
-            raise ValueError("rate_bps must be positive")
+    def __init__(self, rate_bps: Optional[int]) -> None:
+        self._lock = asyncio.Lock()
+        self._last_refill = time.monotonic()
+        self.rate_bps: float = 0.0
+        self.capacity: float = 0.0
+        self._tokens: float = 0.0
+        self.set_rate(rate_bps)
+
+    def set_rate(self, rate_bps: Optional[int]) -> None:
+        """Dynamically update rate limit; None or <= 0 disables throttling."""
+        if rate_bps is None or rate_bps <= 0:
+            self.rate_bps = 0.0
+            self.capacity = 0.0
+            self._tokens = 0.0
+            return
         self.rate_bps = float(rate_bps)
         self.capacity = max(float(rate_bps), 64 * 1024.0)
-        self._tokens = self.capacity
-        self._last_refill = time.monotonic()
-        self._lock = asyncio.Lock()
+        self._tokens = min(self._tokens, self.capacity) if self._tokens > 0 else self.capacity
 
     async def acquire(self, num_bytes: int) -> None:
         """Wait until at least num_bytes tokens are available."""
-        if num_bytes <= 0:
+        if num_bytes <= 0 or self.rate_bps <= 0:
             return
         while True:
             async with self._lock:
+                if self.rate_bps <= 0:
+                    return
                 now = time.monotonic()
                 elapsed = now - self._last_refill
                 self._last_refill = now
