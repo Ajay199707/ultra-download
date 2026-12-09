@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -83,17 +84,90 @@ _DL_RE = re.compile(
 )
 
 
+def _fmt_mb(num: Optional[float]) -> str:
+    if not num or num <= 0:
+        return ""
+    return f" • {num / (1024 * 1024):.1f} MiB"
+
+
+async def fetch_video_formats(
+    url: str,
+    proxy_url: Optional[str] = None,
+) -> tuple[str, list[dict[str, str]]]:
+    """Query yt-dlp -J for video title and deduplicated resolution/audio options."""
+    ytdlp_exe = await ensure_ytdlp()
+    cmd = [str(ytdlp_exe), "-J", "--no-playlist"]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    cmd.append(url)
+
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        **kwargs,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(err.decode("utf-8", errors="replace").strip() or f"yt-dlp exited with {proc.returncode}")
+
+    info: dict[str, Any] = json.loads(out.decode("utf-8", errors="replace"))
+    title = str(info.get("title") or "").strip()
+
+    by_height: dict[int, dict[str, Any]] = {}
+    for fmt in info.get("formats") or []:
+        vcodec = fmt.get("vcodec") or "none"
+        acodec = fmt.get("acodec") or "none"
+        height = fmt.get("height")
+        fid = str(fmt.get("format_id") or "")
+        if vcodec == "none" or not height or not fid:
+            continue
+        h = int(height)
+        ext = str(fmt.get("ext") or "mp4")
+        tbr = float(fmt.get("tbr") or 0.0)
+        fsize = fmt.get("filesize") or fmt.get("filesize_approx")
+        has_audio = acodec != "none"
+        # Prefer mp4/h264-friendly or higher bitrate per resolution
+        score = (10000.0 if ext == "mp4" else 0.0) + tbr
+        prev = by_height.get(h)
+        if prev is None or score > prev["score"]:
+            by_height[h] = {
+                "height": h,
+                "fid": fid if has_audio else f"{fid}+bestaudio/best[height<={h}]",
+                "ext": ext,
+                "size": fsize,
+                "score": score,
+            }
+
+    options: list[dict[str, str]] = [{"label": "Best Available (Auto)", "format_id": "best"}]
+    for h in sorted(by_height.keys(), reverse=True):
+        item = by_height[h]
+        options.append(
+            {
+                "label": f"{h}p ({item['ext']}{_fmt_mb(item['size'])})",
+                "format_id": item["fid"],
+            }
+        )
+    options.append({"label": "Audio Only (MP3)", "format_id": "audio"})
+    return title, options
+
+
 def _format_selector(quality: str) -> list[str]:
-    q = (quality or "best").lower().strip()
-    if q == "audio":
+    q = (quality or "best").strip()
+    q_low = q.lower()
+    if q_low == "audio":
         return ["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]
-    if q == "1080p":
+    if q_low == "1080p":
         return ["-f", "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best", "--merge-output-format", "mp4"]
-    if q == "720p":
+    if q_low == "720p":
         return ["-f", "bestvideo[height<=720]+bestaudio/best[height<=720]/best", "--merge-output-format", "mp4"]
-    if q == "480p":
+    if q_low == "480p":
         return ["-f", "bestvideo[height<=480]+bestaudio/best[height<=480]/best", "--merge-output-format", "mp4"]
-    return ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
+    if q_low == "best":
+        return ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
+    # Exact format_id expression selected from fetch_video_formats
+    return ["-f", q, "--merge-output-format", "mp4"]
 
 
 async def download_social_video(
@@ -118,6 +192,8 @@ async def download_social_video(
         "--continue",
         "--yes-playlist" if allow_playlist else "--no-playlist",
         "--newline",
+        "--progress-template",
+        "download:UG_PROG:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.total_bytes_estimate)s:%(progress.speed)s",
         "--ffmpeg-location",
         str(Path(ffmpeg_exe).parent),
         "-N",
@@ -166,6 +242,20 @@ async def download_social_video(
             last_lines.append(line)
             if len(last_lines) > 15:
                 last_lines.pop(0)
+
+            if line.startswith("UG_PROG:") and on_progress:
+                parts = line.split(":")
+                if len(parts) >= 5:
+                    def _num(s: str) -> float:
+                        try:
+                            return float(s) if s and s != "NA" else 0.0
+                        except ValueError:
+                            return 0.0
+                    dl = int(_num(parts[1]))
+                    tot = int(_num(parts[2]) or _num(parts[3]))
+                    spd = _num(parts[4])
+                    on_progress(dl, tot or None, spd)
+                continue
 
             m = _DL_RE.search(line)
             if m and on_progress:

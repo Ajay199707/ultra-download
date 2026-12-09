@@ -34,7 +34,7 @@ from .server import serve_daemon
 from .telegram_bot import poll_telegram_links, send_telegram_message
 from .torrent import ensure_aria2c, find_aria2c, is_torrent_url, parse_torrent_bytes
 from .updater import UpdateInfo, check_for_updates, download_and_apply_update
-from .video import ensure_ytdlp, find_ytdlp
+from .video import ensure_ytdlp, fetch_video_formats, find_ytdlp, is_social_video_url
 from .winreg_helper import (
     is_magnet_handler_registered,
     is_startup_enabled,
@@ -823,12 +823,19 @@ class PyDMApp:
     def _open_add_dialog(self, prefill_url: str = "") -> None:
         dlg = ctk.CTkToplevel(self.root)
         dlg.title("New Download")
-        dlg.geometry("560x375")
+        dlg.geometry("630x385")
         dlg.transient(self.root)
         dlg.grab_set()
 
         dlg.grid_columnconfigure(1, weight=1)
         selected_torrent_files: dict[str, Optional[list[int]]] = {"indices": None}
+        format_map: dict[str, str] = {
+            "best": "best",
+            "1080p": "1080p",
+            "720p": "720p",
+            "480p": "480p",
+            "audio": "audio",
+        }
 
         ctk.CTkLabel(dlg, text="Download URL:", font=ctk.CTkFont(size=13, weight="bold")).grid(
             row=0, column=0, padx=16, pady=(20, 6), sticky="w"
@@ -859,9 +866,50 @@ class PyDMApp:
             except Exception as exc:
                 messagebox.showerror("Torrent Error", str(exc), parent=dlg)
 
-        ctk.CTkButton(dlg, text=".torrent", width=72, command=browse_torrent).grid(
-            row=0, column=2, padx=(0, 16), pady=(20, 6)
-        )
+        def do_fetch_formats() -> None:
+            u = url_var.get().strip()
+            if not is_social_video_url(u):
+                messagebox.showinfo(
+                    "Fetch Formats",
+                    "Enter a YouTube or social media video URL first.",
+                    parent=dlg,
+                )
+                return
+            fetch_btn.configure(text="Fetching...", state="disabled")
+
+            async def _fetch() -> None:
+                try:
+                    title, opts = await fetch_video_formats(u, proxy_url=self.settings.proxy_url or None)
+                    def _apply() -> None:
+                        if title and not name_var.get().strip():
+                            name_var.set(title)
+                        format_map.clear()
+                        labels = []
+                        for o in opts:
+                            format_map[o["label"]] = o["format_id"]
+                            labels.append(o["label"])
+                        if labels:
+                            quality_menu.configure(values=labels)
+                            quality_var.set(labels[1] if len(labels) > 1 else labels[0])
+                        fetch_btn.configure(text="Fetch Formats", state="normal")
+
+                    self.root.after(0, _apply)
+                except Exception as exc:
+                    self.root.after(
+                        0,
+                        lambda: (
+                            fetch_btn.configure(text="Fetch Formats", state="normal"),
+                            messagebox.showerror("Format Lookup Failed", str(exc), parent=dlg),
+                        ),
+                    )
+
+            asyncio.run_coroutine_threadsafe(_fetch(), self.loop)
+
+        url_btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        url_btns.grid(row=0, column=2, padx=(0, 16), pady=(20, 6))
+        fetch_btn = ctk.CTkButton(url_btns, text="Fetch Formats", width=92, command=do_fetch_formats)
+        fetch_btn.pack(side="left", padx=(0, 4))
+        ctk.CTkButton(url_btns, text=".torrent", width=62, command=browse_torrent).pack(side="left")
 
         ctk.CTkLabel(dlg, text="Filename (optional):").grid(row=1, column=0, padx=16, pady=6, sticky="w")
         name_var = ctk.StringVar()
@@ -877,9 +925,10 @@ class PyDMApp:
         q_row = ctk.CTkFrame(dlg, fg_color="transparent")
         q_row.grid(row=3, column=1, columnspan=2, pady=6, sticky="w")
         quality_var = ctk.StringVar(value="best")
-        ctk.CTkOptionMenu(
-            q_row, values=["best", "1080p", "720p", "480p", "audio"], variable=quality_var, width=110
-        ).pack(side="left", padx=(0, 12))
+        quality_menu = ctk.CTkOptionMenu(
+            q_row, values=["best", "1080p", "720p", "480p", "audio"], variable=quality_var, width=180
+        )
+        quality_menu.pack(side="left", padx=(0, 10))
         playlist_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(q_row, text="Playlist", variable=playlist_var, width=75).pack(side="left", padx=(0, 8))
         subs_var = ctk.BooleanVar(value=False)
@@ -942,7 +991,7 @@ class PyDMApp:
                     ):
                         return
 
-            q_choice = quality_var.get().strip() or "best"
+            q_choice = format_map.get(quality_var.get().strip(), quality_var.get().strip()) or "best"
             sel_files = selected_torrent_files["indices"]
             pl_flag = bool(playlist_var.get())
             subs_flag = bool(subs_var.get())
