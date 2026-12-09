@@ -17,6 +17,7 @@ def main() -> int:
     entry = root / "scripts" / "launcher_gui.py"
     ico = root / "assets" / "ultraget.ico"
     assets_dir = root / "assets"
+    ext_dir = root / "extension"
     cmd = [
         sys.executable,
         "-m",
@@ -32,6 +33,8 @@ def main() -> int:
         "customtkinter",
         "--add-data",
         f"{assets_dir};assets",
+        "--add-data",
+        f"{ext_dir};extension",
         "--icon",
         str(ico),
         "--name",

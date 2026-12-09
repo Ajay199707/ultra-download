@@ -484,6 +484,21 @@ def _asset_path(name: str) -> Path:
     return Path(__file__).resolve().parents[2] / "assets" / name
 
 
+def _extension_dir() -> Path:
+    """Return a persistent extension folder (copied to ~/.pydm/extension when frozen)."""
+    import shutil
+
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        bundled = Path(base) / "extension"
+        dest = Path.home() / ".pydm" / "extension"
+        if bundled.is_dir():
+            shutil.copytree(bundled, dest, dirs_exist_ok=True)
+            return dest
+    src_ext = Path(__file__).resolve().parents[2] / "extension"
+    return src_ext if src_ext.is_dir() else (Path.home() / ".pydm")
+
+
 class PyDMApp:
     """Modern CustomTkinter desktop application for UltraGet."""
 
@@ -1429,7 +1444,7 @@ class PyDMApp:
             width=80,
             fg_color=("#e2e8f0", "#1e293b"),
             text_color=("#0f172a", "#e2e8f0"),
-            command=lambda: _open_path(Path(__file__).resolve().parents[2] / "extension"),
+            command=lambda: _open_path(_extension_dir()),
         ).pack(side="left", padx=(0, 8))
 
         def install_helpers() -> None:
