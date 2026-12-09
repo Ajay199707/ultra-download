@@ -425,6 +425,27 @@ class Phase6FeaturesTests(unittest.TestCase):
             self.assertEqual(q2.clear_completed(), 1)
             self.assertIsNone(q2.get_job(loaded.id))
 
+    def test_backup_export_import_and_per_job_speed(self) -> None:
+        from pydm.backup import export_backup, import_backup
+        from pydm.config import AppSettings
+        from pydm.queue import DownloadQueue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q1 = DownloadQueue(db_path=Path(tmp) / "q1.db", download_dir=Path(tmp))
+            job = q1.add_job("https://example.com/file.zip", auto_start=False)
+            self.assertTrue(q1.set_job_speed_limit(job.id, 256_000))
+            self.assertEqual(q1.get_job(job.id).max_speed_bps, 256_000)
+
+            s = AppSettings(download_dir=tmp, daemon_port=9191)
+            bak_path = Path(tmp) / "backup.json"
+            export_backup(s, q1, bak_path)
+
+            q2 = DownloadQueue(db_path=Path(tmp) / "q2.db", download_dir=Path(tmp))
+            restored_s, added = import_backup(bak_path, q2)
+            self.assertEqual(restored_s.daemon_port, 9191)
+            self.assertEqual(added, 1)
+            self.assertEqual(q2.get_job(job.id).max_speed_bps, 256_000)
+
 
 if __name__ == "__main__":
     unittest.main()

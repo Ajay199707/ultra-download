@@ -1,9 +1,15 @@
-const DAEMON_BASE = "http://127.0.0.1:9090";
+const DEFAULT_PORT = 9090;
 const tabMediaMap = new Map();
+
+async function getDaemonBase() {
+  const { daemonPort = DEFAULT_PORT } = await chrome.storage.local.get("daemonPort");
+  return `http://127.0.0.1:${daemonPort || DEFAULT_PORT}`;
+}
 
 async function isDaemonOnline() {
   try {
-    const res = await fetch(`${DAEMON_BASE}/api/health`, { method: "GET" });
+    const base = await getDaemonBase();
+    const res = await fetch(`${base}/api/health`, { method: "GET" });
     return res.ok;
   } catch {
     return false;
@@ -28,7 +34,8 @@ async function sendToUltraGet({ url, filename, referrer, quality }) {
   if (referrer) headers["Referer"] = referrer;
   if (cookieHeader) headers["Cookie"] = cookieHeader;
 
-  const res = await fetch(`${DAEMON_BASE}/api/downloads`, {
+  const base = await getDaemonBase();
+  const res = await fetch(`${base}/api/downloads`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({

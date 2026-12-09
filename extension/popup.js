@@ -1,10 +1,14 @@
-const DAEMON_BASE = "http://127.0.0.1:9090";
+async function getDaemonBase() {
+  const { daemonPort = 9090 } = await chrome.storage.local.get("daemonPort");
+  return `http://127.0.0.1:${daemonPort || 9090}`;
+}
 
 async function refreshStatus() {
   const badge = document.getElementById("connBadge");
   const statusText = document.getElementById("statusText");
   try {
-    const res = await fetch(`${DAEMON_BASE}/api/downloads`);
+    const base = await getDaemonBase();
+    const res = await fetch(`${base}/api/downloads`);
     if (!res.ok) throw new Error("Offline");
     const data = await res.json();
     const active = (data.downloads || []).filter((d) => d.status === "downloading").length;
@@ -33,6 +37,7 @@ function sendUrl(url, quality, statusText, referrer = "") {
 
 document.addEventListener("DOMContentLoaded", async () => {
   const toggle = document.getElementById("interceptToggle");
+  const portInput = document.getElementById("portInput");
   const urlInput = document.getElementById("urlInput");
   const qualitySelect = document.getElementById("qualitySelect");
   const sendBtn = document.getElementById("sendBtn");
@@ -40,10 +45,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   const sniffedList = document.getElementById("sniffedList");
   const statusText = document.getElementById("statusText");
 
-  const { interceptEnabled = true } = await chrome.storage.local.get("interceptEnabled");
+  const { interceptEnabled = true, daemonPort = 9090 } = await chrome.storage.local.get(["interceptEnabled", "daemonPort"]);
   toggle.checked = interceptEnabled;
+  portInput.value = String(daemonPort || 9090);
   toggle.addEventListener("change", () => {
     chrome.storage.local.set({ interceptEnabled: toggle.checked });
+  });
+  portInput.addEventListener("change", () => {
+    const p = Math.max(1024, Math.min(65535, parseInt(portInput.value || "9090", 10) || 9090));
+    portInput.value = String(p);
+    chrome.storage.local.set({ daemonPort: p }, refreshStatus);
   });
 
   sendBtn.addEventListener("click", () => {

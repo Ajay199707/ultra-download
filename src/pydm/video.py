@@ -100,6 +100,8 @@ async def download_social_video(
     output_dir: Path,
     quality: str = "best",
     connections: int = 4,
+    allow_playlist: bool = False,
+    subtitles: bool = False,
     cancel_event: Optional[asyncio.Event] = None,
     proxy_url: Optional[str] = None,
     max_speed_bps: Optional[int] = None,
@@ -113,7 +115,7 @@ async def download_social_video(
     cmd = [
         str(ytdlp_exe),
         "--continue",
-        "--no-playlist",
+        "--yes-playlist" if allow_playlist else "--no-playlist",
         "--newline",
         "--ffmpeg-location",
         str(Path(ffmpeg_exe).parent),
@@ -125,6 +127,8 @@ async def download_social_video(
         "--print",
         "after_move:filepath",
     ]
+    if subtitles:
+        cmd.extend(["--write-subs", "--write-auto-subs", "--embed-subs", "--sub-langs", "en.*"])
     if proxy_url:
         cmd.extend(["--proxy", proxy_url])
     if max_speed_bps and max_speed_bps > 0:

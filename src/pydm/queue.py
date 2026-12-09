@@ -53,6 +53,8 @@ class DownloadJob:
     quality: str = "best"
     selected_files: Optional[list[int]] = None
     scan_status: Optional[str] = None
+    allow_playlist: bool = False
+    subtitles: bool = False
     live_segments: list[Segment] = field(default_factory=list, repr=False)
     is_single_stream: Optional[bool] = field(default=None, repr=False)
 
@@ -309,6 +311,8 @@ class DownloadQueue:
         headers: Optional[dict[str, str]] = None,
         quality: str = "best",
         selected_files: Optional[list[int]] = None,
+        allow_playlist: bool = False,
+        subtitles: bool = False,
         auto_start: bool = True,
     ) -> DownloadJob:
         job_id = uuid.uuid4().hex[:10]
@@ -341,6 +345,8 @@ class DownloadQueue:
             headers=merged_headers,
             quality=quality or "best",
             selected_files=selected_files,
+            allow_playlist=allow_playlist,
+            subtitles=subtitles,
         )
         self._jobs[job_id] = job
         self._save_job(job)
@@ -367,6 +373,18 @@ class DownloadQueue:
             job = self._jobs.get(jid)
             if job:
                 limiter.set_rate(self._effective_speed_bps(job))
+
+    def set_job_speed_limit(self, job_id: str, bps: Optional[int]) -> bool:
+        """Update a single job's speed cap live and persist it."""
+        job = self._jobs.get(job_id)
+        if not job:
+            return False
+        job.max_speed_bps = bps if (bps and bps > 0) else None
+        limiter = self._active_limiters.get(job_id)
+        if limiter:
+            limiter.set_rate(self._effective_speed_bps(job))
+        self._save_job(job)
+        return True
 
     def apply_schedule_tick(self) -> None:
         """Apply schedule window: pause/resume in pause_outside mode or throttle in bandwidth_profile mode."""
@@ -499,6 +517,8 @@ class DownloadQueue:
                     output_dir=out_dir,
                     quality=job.quality,
                     connections=job.connections,
+                    allow_playlist=job.allow_playlist,
+                    subtitles=job.subtitles,
                     cancel_event=cancel_ev,
                     proxy_url=self.proxy_url,
                     max_speed_bps=eff_speed,

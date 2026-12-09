@@ -12,7 +12,7 @@ import tkinter as tk
 import webbrowser
 from collections import deque
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from typing import Optional
 
 import customtkinter as ctk
@@ -23,6 +23,7 @@ try:
 except Exception:  # pragma: no cover
     pystray = None
 
+from .backup import export_backup, import_backup
 from .config import AppSettings, is_within_schedule, load_settings, save_settings
 from .kaggle import load_kaggle_credentials, parse_kaggle_dataset_url, save_kaggle_credentials
 from .media import ensure_ffmpeg, find_ffmpeg
@@ -140,6 +141,7 @@ class _DownloadCard(ctk.CTkFrame):
 
         self._ctx_menu = tk.Menu(self, tearoff=0)
         self._ctx_menu.add_command(label="Copy URL", command=self._copy_url)
+        self._ctx_menu.add_command(label="Set Speed Limit...", command=self._set_job_speed)
         self._ctx_menu.add_command(label="Re-check SHA-256", command=self._recheck_sha256)
         self._ctx_menu.add_command(label="Open Folder", command=self._open_folder)
         for w in (self, self.title_lbl):
@@ -273,6 +275,21 @@ class _DownloadCard(ctk.CTkFrame):
             return
         self.app.root.clipboard_clear()
         self.app.root.clipboard_append(job.url)
+
+    def _set_job_speed(self) -> None:
+        raw = simpledialog.askstring(
+            "Per-Job Speed Limit",
+            "Enter max speed (e.g. 500K, 2M) or leave blank for Unlimited:",
+            parent=self.app.root,
+        )
+        if raw is None:
+            return
+        try:
+            bps = parse_speed_limit(raw.strip() or None)
+        except ValueError as exc:
+            messagebox.showerror("Invalid Speed", str(exc), parent=self.app.root)
+            return
+        self.app.loop.call_soon_threadsafe(lambda: self.app.queue.set_job_speed_limit(self.job_id, bps))
 
     def _open_folder(self) -> None:
         job = self.app.queue.get_job(self.job_id)
@@ -857,10 +874,16 @@ class PyDMApp:
         ctk.CTkEntry(dlg, textvariable=conn_var, width=80).grid(row=2, column=1, pady=6, sticky="w")
 
         ctk.CTkLabel(dlg, text="Video / Stream Quality:").grid(row=3, column=0, padx=16, pady=6, sticky="w")
+        q_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        q_row.grid(row=3, column=1, columnspan=2, pady=6, sticky="w")
         quality_var = ctk.StringVar(value="best")
         ctk.CTkOptionMenu(
-            dlg, values=["best", "1080p", "720p", "480p", "audio"], variable=quality_var, width=120
-        ).grid(row=3, column=1, pady=6, sticky="w")
+            q_row, values=["best", "1080p", "720p", "480p", "audio"], variable=quality_var, width=110
+        ).pack(side="left", padx=(0, 12))
+        playlist_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(q_row, text="Playlist", variable=playlist_var, width=75).pack(side="left", padx=(0, 8))
+        subs_var = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(q_row, text="Subtitles", variable=subs_var, width=85).pack(side="left")
 
         ctk.CTkLabel(dlg, text="Max Speed (e.g. 2M):").grid(row=4, column=0, padx=16, pady=6, sticky="w")
         speed_var = ctk.StringVar(value=self.settings.default_max_speed)
@@ -921,6 +944,8 @@ class PyDMApp:
 
             q_choice = quality_var.get().strip() or "best"
             sel_files = selected_torrent_files["indices"]
+            pl_flag = bool(playlist_var.get())
+            subs_flag = bool(subs_var.get())
             self.loop.call_soon_threadsafe(
                 lambda: self.queue.add_job(
                     url=url,
@@ -930,6 +955,8 @@ class PyDMApp:
                     expected_sha256=sha_val,
                     quality=q_choice,
                     selected_files=sel_files,
+                    allow_playlist=pl_flag,
+                    subtitles=subs_flag,
                 )
             )
             dlg.destroy()
@@ -1431,14 +1458,59 @@ class PyDMApp:
             self.loop.call_soon_threadsafe(self.queue.apply_schedule_tick)
             dlg.destroy()
 
+        def do_export() -> None:
+            fp = filedialog.asksaveasfilename(
+                title="Export UltraGet Backup",
+                defaultextension=".json",
+                initialfile="ultraget_backup.json",
+                filetypes=[("JSON files", "*.json")],
+                parent=dlg,
+            )
+            if fp:
+                export_backup(self.settings, self.queue, Path(fp))
+                messagebox.showinfo("Backup Exported", f"Saved backup to:\n{fp}", parent=dlg)
+
+        def do_import() -> None:
+            fp = filedialog.askopenfilename(
+                title="Import UltraGet Backup",
+                filetypes=[("JSON files", "*.json")],
+                parent=dlg,
+            )
+            if not fp:
+                return
+            try:
+                new_settings, added = import_backup(Path(fp), self.queue)
+                self.settings = new_settings
+                messagebox.showinfo("Backup Imported", f"Restored settings and {added} download entries.", parent=dlg)
+                dlg.destroy()
+            except Exception as exc:
+                messagebox.showerror("Import Failed", str(exc), parent=dlg)
+
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
         btn_row.grid(row=14, column=0, columnspan=3, padx=16, pady=(14, 12), sticky="ew")
         ctk.CTkButton(
             btn_row,
-            text="Check for Updates",
+            text="Check Updates",
+            width=105,
             fg_color=("#e2e8f0", "#1e293b"),
             text_color=("#0f172a", "#e2e8f0"),
             command=lambda: self._check_updates_manual(dlg),
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            btn_row,
+            text="Export",
+            width=64,
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=do_export,
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            btn_row,
+            text="Import",
+            width=64,
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=do_import,
         ).pack(side="left")
         ctk.CTkButton(btn_row, text="Save", command=save_all).pack(side="right")
         ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
