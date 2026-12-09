@@ -15,6 +15,7 @@ from typing import Callable, Optional
 
 from .engine import DownloadPaused, download_file, sanitize_filename
 from .kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
+from .media import download_stream, is_stream_url
 from .models import DownloadConfig, ProbeResult, Segment
 from .state import load_state, save_state, state_path_for, temp_dir_for
 
@@ -332,6 +333,38 @@ class DownloadQueue:
             headers=job.headers,
         )
         try:
+            if is_stream_url(job.url):
+                out_p = Path(job.output_path)
+                if out_p.suffix.lower() in (".m3u8", ".mpd", ""):
+                    out_p = out_p.with_suffix(".mp4")
+                    job.filename = out_p.name
+                    job.output_path = str(out_p)
+                    self._save_job(job)
+
+                t0 = time.perf_counter()
+
+                def on_stream_seg(done: int, total: int) -> None:
+                    job.downloaded_bytes = done
+                    job.total_bytes = total
+                    if self.on_update:
+                        self.on_update(job)
+
+                await download_stream(
+                    url=job.url,
+                    output_path=out_p,
+                    connections=job.connections,
+                    headers=job.headers,
+                    on_segment_done=on_stream_seg,
+                )
+                job.status = "completed"
+                job.total_bytes = out_p.stat().st_size if out_p.exists() else job.total_bytes
+                job.downloaded_bytes = job.total_bytes or 0
+                job.merge_pct = 100.0
+                job.elapsed_seconds = time.perf_counter() - t0
+                job.speed_bps = 0.0
+                self._save_job(job)
+                return
+
             res = await download_file(
                 url=job.url,
                 output_path=Path(job.output_path),

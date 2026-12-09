@@ -196,11 +196,44 @@ def _can_resume(saved: Optional[DownloadState], probe: ProbeResult, dest: Path) 
     return True
 
 
+def _steal_segment(
+    segments: list[Segment],
+    min_steal_bytes: int = 512 * 1024,
+) -> Optional[Segment]:
+    """Split the slowest active segment in half and return the new stolen tail segment."""
+    best_seg: Optional[Segment] = None
+    best_rem = 0
+    for s in segments:
+        if s.completed:
+            continue
+        rem = s.end - s.current + 1
+        if rem > best_rem:
+            best_rem = rem
+            best_seg = s
+
+    if best_seg is None or best_rem < min_steal_bytes * 2:
+        return None
+
+    mid = best_seg.current + (best_rem // 2)
+    stolen = Segment(index=len(segments), start=mid, end=best_seg.end)
+    best_seg.end = mid - 1
+    segments.append(stolen)
+    return stolen
+
+
+class _RetryAfterError(httpx.HTTPError):
+    """Raised when server responds with 429/503 and optional Retry-After delay."""
+
+    def __init__(self, message: str, delay: float) -> None:
+        super().__init__(message)
+        self.delay = delay
+
+
 async def _download_segment(
     client: httpx.AsyncClient,
     url: str,
     segment: Segment,
-    part_path: Path,
+    dest: Path,
     config: DownloadConfig,
     limiter: Optional[TokenBucketLimiter] = None,
     cancel_event: Optional[asyncio.Event] = None,
@@ -212,6 +245,7 @@ async def _download_segment(
         segment.completed = True
         return
 
+    part_path = _segment_part_path(dest, segment.index)
     attempt = 0
     while attempt <= config.max_retries:
         if cancel_event and cancel_event.is_set():
@@ -227,6 +261,13 @@ async def _download_segment(
         bytes_in_attempt = 0
         try:
             async with client.stream("GET", url, headers=req_headers, follow_redirects=True) as resp:
+                if resp.status_code in (429, 503):
+                    ra = resp.headers.get("retry-after", "")
+                    wait_s = float(ra) if ra.isdigit() else 3.0
+                    raise _RetryAfterError(
+                        f"HTTP {resp.status_code}",
+                        delay=max(1.0, min(wait_s, 30.0)),
+                    )
                 if resp.status_code not in (200, 206):
                     resp.raise_for_status()
 
@@ -239,7 +280,10 @@ async def _download_segment(
                             raise DownloadPaused()
                         if not chunk:
                             continue
+                        # Re-read segment.end dynamically in case another worker stole the tail
                         remaining = segment.end - segment.current + 1
+                        if remaining <= 0:
+                            break
                         if len(chunk) > remaining:
                             chunk = chunk[:remaining]
 
@@ -260,6 +304,13 @@ async def _download_segment(
             return
         except DownloadPaused:
             raise
+        except _RetryAfterError as exc:
+            attempt += 1
+            if attempt > config.max_retries:
+                raise RuntimeError(
+                    f"Segment {segment.index} rate-limited after {config.max_retries + 1} attempts: {exc}"
+                ) from exc
+            await asyncio.sleep(exc.delay)
         except (httpx.HTTPError, OSError) as exc:
             if bytes_in_attempt > 0:
                 # Server/CDN dropped an active connection after sending data; reset retry budget.
@@ -352,18 +403,19 @@ def _merge_segment_parts(
     total_size: int = 0,
     on_merge_progress: Optional[Callable[[int, int], None]] = None,
 ) -> Path:
-    """Combine .part.<index> files sequentially into dest, freeing each part immediately."""
-    part0 = _segment_part_path(dest, segments[0].index)
+    """Combine .part.<index> files sequentially (sorted by start offset) into dest."""
+    ordered = sorted(segments, key=lambda s: s.start)
+    part0 = _segment_part_path(dest, ordered[0].index)
     if part0.exists():
         _retry_replace(part0, temp_dest)
     merged = temp_dest.stat().st_size if temp_dest.exists() else 0
     if on_merge_progress and total_size > 0:
         on_merge_progress(merged, total_size)
 
-    if len(segments) > 1:
+    if len(ordered) > 1:
         last_notify = time.monotonic()
         with open(temp_dest, "ab") as out_fh:
-            for seg in segments[1:]:
+            for seg in ordered[1:]:
                 p = _segment_part_path(dest, seg.index)
                 if not p.exists():
                     continue
@@ -412,7 +464,8 @@ async def download_file(
         max_connections=max(cfg.connections + 4, 16),
         max_keepalive_connections=max(cfg.connections, 8),
     )
-    timeout = httpx.Timeout(cfg.timeout)
+    # Fast 8s read/stall timeout so hung CDN sockets recover quickly
+    timeout = httpx.Timeout(connect=15.0, read=min(cfg.timeout, 8.0), write=15.0, pool=15.0)
 
     async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
         probe = await probe_url(client, url, headers=cfg.headers)
@@ -457,23 +510,26 @@ async def download_file(
             stop_saver = asyncio.Event()
             saver_task = asyncio.create_task(_periodic_state_saver(meta_path, probe, segments, stop_saver))
 
-            try:
-                tasks = [
-                    asyncio.create_task(
-                        _download_segment(
-                            client=client,
-                            url=probe.final_url,
-                            segment=seg,
-                            part_path=_segment_part_path(dest, seg.index),
-                            config=cfg,
-                            limiter=limiter,
-                            cancel_event=cancel_event,
-                            on_progress=on_progress,
-                            total_size=probe.total_size,
-                        )
+            async def _worker(initial_seg: Segment) -> None:
+                current_seg: Optional[Segment] = initial_seg
+                while current_seg is not None:
+                    await _download_segment(
+                        client=client,
+                        url=probe.final_url,
+                        segment=current_seg,
+                        dest=dest,
+                        config=cfg,
+                        limiter=limiter,
+                        cancel_event=cancel_event,
+                        on_progress=on_progress,
+                        total_size=probe.total_size,
                     )
-                    for seg in segments
-                ]
+                    current_seg = _steal_segment(segments, min_steal_bytes=max(cfg.min_segment_size, 512 * 1024))
+                    if current_seg is not None and on_segments:
+                        on_segments(segments)
+
+            try:
+                tasks = [asyncio.create_task(_worker(seg)) for seg in segments]
                 try:
                     await asyncio.gather(*tasks)
                 except BaseException:

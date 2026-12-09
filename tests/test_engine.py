@@ -12,7 +12,7 @@ from pathlib import Path
 
 from unittest.mock import patch
 
-from pydm.engine import _retry_replace, compute_segments, download_file, sanitize_filename
+from pydm.engine import _retry_replace, _steal_segment, compute_segments, download_file, sanitize_filename
 from pydm.models import DownloadConfig
 
 
@@ -23,6 +23,8 @@ class _RangeTestHandler(BaseHTTPRequestHandler):
     support_ranges: bool = True
     omit_head_accept_ranges: bool = False
     drop_after_bytes: int = 0
+    return_429_once: bool = False
+    _seen_429: bool = False
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         return  # Silence server logs during tests
@@ -36,6 +38,12 @@ class _RangeTestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if self.return_429_once and not type(self)._seen_429:
+            type(self)._seen_429 = True
+            self.send_response(429)
+            self.send_header("Retry-After", "1")
+            self.end_headers()
+            return
         range_header = self.headers.get("Range")
         if self.support_ranges and range_header and range_header.startswith("bytes="):
             spec = range_header.removeprefix("bytes=")
@@ -73,6 +81,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         support_ranges: bool,
         omit_head_accept_ranges: bool = False,
         drop_after_bytes: int = 0,
+        return_429_once: bool = False,
     ) -> tuple[ThreadingHTTPServer, str]:
         handler_cls = type(
             "ConfiguredHandler",
@@ -82,6 +91,8 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
                 "support_ranges": support_ranges,
                 "omit_head_accept_ranges": omit_head_accept_ranges,
                 "drop_after_bytes": drop_after_bytes,
+                "return_429_once": return_429_once,
+                "_seen_429": False,
             },
         )
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
@@ -126,6 +137,31 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual(calls, 3)
             self.assertEqual(dst.read_bytes(), b"ok")
+
+    def test_steal_segment_splits_largest_active_segment(self) -> None:
+        segs = compute_segments(total_size=4 * 1024 * 1024, connections=2, min_segment_size=64 * 1024)
+        segs[0].completed = True
+        segs[0].current = segs[0].end + 1
+        stolen = _steal_segment(segs, min_steal_bytes=512 * 1024)
+        self.assertIsNotNone(stolen)
+        assert stolen is not None
+        self.assertEqual(len(segs), 3)
+        self.assertEqual(segs[1].end + 1, stolen.start)
+        self.assertEqual(sum(s.total_bytes for s in segs), 4 * 1024 * 1024)
+
+    async def test_handles_429_retry_after(self) -> None:
+        server, url = self._start_server(support_ranges=True, return_429_once=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dest = Path(tmpdir) / "ratelimited.bin"
+                cfg = DownloadConfig(connections=4, min_segment_size=64 * 1024)
+                result = await download_file(url, output_path=dest, config=cfg)
+
+                self.assertEqual(result.total_bytes, len(self.payload))
+                self.assertEqual(hashlib.sha256(dest.read_bytes()).hexdigest(), self.expected_sha256)
+        finally:
+            server.shutdown()
+            server.server_close()
 
     async def test_segmented_download_matches_sha256(self) -> None:
         server, url = self._start_server(support_ranges=True)
