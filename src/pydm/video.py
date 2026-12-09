@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlparse
@@ -135,10 +136,12 @@ async def download_social_video(
         cmd.extend(["-r", str(max_speed_bps)])
     cmd.append(url)
 
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        **kwargs,
     )
 
     async def _watch_cancel() -> None:

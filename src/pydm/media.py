@@ -137,7 +137,8 @@ def run_ffmpeg_mux(
         cmd.extend(["-c", "copy"])
 
     cmd.append(str(output_path))
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, **kwargs)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed (code {proc.returncode}): {proc.stderr.strip()}")
 

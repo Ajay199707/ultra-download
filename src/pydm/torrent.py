@@ -8,6 +8,7 @@ import io
 import os
 import re
 import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -197,10 +198,12 @@ async def download_torrent(
         cmd.append(f"--all-proxy={proxy_url}")
     cmd.append(url)
 
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        **kwargs,
     )
 
     async def _watch_cancel() -> None:

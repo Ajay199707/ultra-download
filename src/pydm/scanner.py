@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -34,6 +35,7 @@ async def scan_with_defender(file_path: Path) -> tuple[str, str]:
     if not file_path.exists():
         return "skipped", "File missing"
 
+    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     proc = await asyncio.create_subprocess_exec(
         str(exe),
         "-Scan",
@@ -43,6 +45,7 @@ async def scan_with_defender(file_path: Path) -> tuple[str, str]:
         str(file_path),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
+        **kwargs,
     )
     out, _ = await proc.communicate()
     msg = out.decode("utf-8", errors="replace").strip()
