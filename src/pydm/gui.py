@@ -545,6 +545,7 @@ class PyDMApp:
             auto_defender_scan=self.settings.auto_defender_scan,
             auto_sha256_sidecar=self.settings.auto_sha256_sidecar,
             site_profiles=self.settings.site_profiles,
+            on_external_add=lambda job: self.root.after(0, lambda j=job: self._open_mini_status_dialog(j)),
         )
         self._bg_thread = threading.Thread(target=self._run_async_loop, daemon=True)
         self._bg_thread.start()
@@ -1854,6 +1855,107 @@ class PyDMApp:
             self._last_clipboard = text
             if messagebox.askyesno("URL Detected in Clipboard", f"Download this URL?\n\n{text}", parent=self.root):
                 self._open_add_dialog(prefill_url=text)
+
+    def _open_mini_status_dialog(self, job: DownloadJob) -> None:
+        """Open a compact XDM-style floating download status dialog for browser-triggered jobs."""
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("UltraGet — Downloading")
+        dlg.geometry("440x185")
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.grid_columnconfigure(0, weight=1)
+
+        top = ctk.CTkFrame(dlg, fg_color="transparent")
+        top.grid(row=0, column=0, padx=16, pady=(14, 6), sticky="ew")
+        top.grid_columnconfigure(0, weight=1)
+        name_lbl = ctk.CTkLabel(top, text=job.filename, font=ctk.CTkFont(size=13, weight="bold"), anchor="w")
+        name_lbl.grid(row=0, column=0, sticky="w")
+        badge = ctk.CTkLabel(
+            top,
+            text=job.status.upper(),
+            font=ctk.CTkFont(size=10, weight="bold"),
+            corner_radius=6,
+            padx=7,
+            pady=1,
+            text_color="#ffffff",
+            fg_color=STATUS_COLORS.get(job.status, ("#64748b", "#64748b")),
+        )
+        badge.grid(row=0, column=1, padx=(8, 0), sticky="e")
+
+        pbar = ctk.CTkProgressBar(dlg, height=8, corner_radius=4)
+        pbar.set(0.0)
+        pbar.grid(row=1, column=0, padx=16, pady=(4, 6), sticky="ew")
+
+        meta_lbl = ctk.CTkLabel(dlg, text="Connecting...", font=ctk.CTkFont(size=11), text_color=("#64748b", "#94a3b8"), anchor="w")
+        meta_lbl.grid(row=2, column=0, padx=16, pady=(0, 10), sticky="ew")
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=3, column=0, padx=16, pady=(0, 14), sticky="ew")
+
+        def open_main() -> None:
+            self._show_window()
+            dlg.destroy()
+
+        ctk.CTkButton(
+            btn_row,
+            text="Show Main App",
+            width=110,
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=open_main,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            btn_row,
+            text="Close",
+            width=70,
+            fg_color="transparent",
+            border_width=1,
+            command=dlg.destroy,
+        ).pack(side="right")
+
+        folder_btn = ctk.CTkButton(
+            btn_row,
+            text="Folder",
+            width=70,
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=lambda: _open_path(Path(job.output_path), select_in_folder=True),
+        )
+        folder_btn.pack(side="right", padx=(0, 6))
+
+        act_btn = ctk.CTkButton(btn_row, text="Pause", width=80, command=lambda: self.pause_job(job.id))
+        act_btn.pack(side="right", padx=(0, 6))
+
+        def refresh_mini() -> None:
+            if not dlg.winfo_exists():
+                return
+            cur = self.queue.get_job(job.id)
+            if cur is None:
+                dlg.destroy()
+                return
+            data = cur.to_dict()
+            name_lbl.configure(text=cur.filename)
+            badge.configure(text=cur.status.upper(), fg_color=STATUS_COLORS.get(cur.status, ("#64748b", "#64748b")))
+            if cur.status == "completed":
+                pbar.set(1.0)
+                meta_lbl.configure(text=f"100.0%  •  {_fmt_bytes(cur.total_bytes)}  •  Completed")
+                act_btn.configure(text="Open", fg_color=("#16a34a", "#15803d"), command=lambda p=Path(cur.output_path): _open_path(p, False))
+            elif cur.status in ("paused", "failed"):
+                pbar.set(max(0.0, min(1.0, data["progress_pct"] / 100.0)))
+                err = f"  •  {cur.error[:45]}" if cur.error else ""
+                meta_lbl.configure(text=f"{data['progress_pct']:.1f}%  •  {_fmt_bytes(cur.downloaded_bytes)} / {_fmt_bytes(cur.total_bytes)}{err}")
+                act_btn.configure(text="Resume", fg_color=("#2563eb", "#1d4ed8"), command=lambda: self.resume_job(cur.id))
+            else:
+                pbar.set(max(0.0, min(1.0, data["progress_pct"] / 100.0)))
+                eta = _fmt_eta(cur.total_bytes, cur.downloaded_bytes, cur.speed_bps)
+                meta_lbl.configure(
+                    text=f"{data['progress_pct']:.1f}%  •  {_fmt_bytes(cur.downloaded_bytes)} / {_fmt_bytes(cur.total_bytes)}  •  {_fmt_bytes(cur.speed_bps)}/s  •  ETA {eta}"
+                )
+                act_btn.configure(text="Pause", fg_color=("#d97706", "#b45309"), command=lambda: self.pause_job(cur.id))
+            dlg.after(300, refresh_mini)
+
+        refresh_mini()
 
     def _refresh_ui(self) -> None:
         jobs = self.queue.list_jobs()

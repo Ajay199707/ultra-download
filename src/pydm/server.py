@@ -74,6 +74,7 @@ def create_app(queue: DownloadQueue, api_token: Optional[str] = None) -> web.App
             expected_sha256=expected_sha256,
             headers=headers,
             quality=quality,
+            from_extension=True,
         )
         return web.json_response(job.to_dict(), status=201)
 

@@ -2,6 +2,7 @@ const DEFAULT_PORT = 9090;
 const NATIVE_HOST = "com.ultraget.host";
 const tabMediaMap = new Map();
 let registeredExt = false;
+let launchingPromise = null;
 
 async function getDaemonBase() {
   const { daemonPort = DEFAULT_PORT } = await chrome.storage.local.get("daemonPort");
@@ -28,18 +29,29 @@ async function isDaemonOnline() {
 
 async function ensureDaemonRunning() {
   if (await isDaemonOnline()) return true;
-  try {
-    await new Promise((resolve) => {
-      chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "launch" }, () => resolve());
-    });
-  } catch {
+  if (launchingPromise) return launchingPromise;
+
+  launchingPromise = (async () => {
+    try {
+      await new Promise((resolve) => {
+        chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "launch" }, () => resolve());
+      });
+    } catch {
+      return false;
+    }
+    // PyInstaller onefile .exe takes ~5-10s to unpack on cold start
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 400));
+      if (await isDaemonOnline()) return true;
+    }
     return false;
+  })();
+
+  try {
+    return await launchingPromise;
+  } finally {
+    launchingPromise = null;
   }
-  for (let i = 0; i < 12; i++) {
-    await new Promise((r) => setTimeout(r, 400));
-    if (await isDaemonOnline()) return true;
-  }
-  return false;
 }
 
 async function getCookieHeader(url) {

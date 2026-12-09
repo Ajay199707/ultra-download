@@ -120,6 +120,7 @@ class DownloadQueue:
         global_speed_bps: Optional[int] = None,
         site_profiles: Optional[dict[str, dict[str, str]]] = None,
         on_update: Optional[Callable[[DownloadJob], None]] = None,
+        on_external_add: Optional[Callable[[DownloadJob], None]] = None,
     ) -> None:
         self.db_path = db_path or default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,6 +140,7 @@ class DownloadQueue:
         self.global_speed_bps = global_speed_bps
         self.site_profiles: dict[str, dict[str, str]] = dict(site_profiles or {})
         self.on_update = on_update
+        self.on_external_add = on_external_add
 
         self._jobs: dict[str, DownloadJob] = {}
         self._tasks: dict[str, asyncio.Task] = {}
@@ -314,6 +316,7 @@ class DownloadQueue:
         allow_playlist: bool = False,
         subtitles: bool = False,
         auto_start: bool = True,
+        from_extension: bool = False,
     ) -> DownloadJob:
         job_id = uuid.uuid4().hex[:10]
         merged_headers = match_site_headers(url, self.site_profiles)
@@ -352,6 +355,8 @@ class DownloadQueue:
         self._save_job(job)
         if auto_start:
             self._schedule_next()
+        if from_extension and self.on_external_add:
+            self.on_external_add(job)
         return job
 
     def _active_count(self) -> int:
