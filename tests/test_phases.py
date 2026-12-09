@@ -441,7 +441,7 @@ class Phase6FeaturesTests(unittest.TestCase):
             export_backup(s, q1, bak_path)
 
             q2 = DownloadQueue(db_path=Path(tmp) / "q2.db", download_dir=Path(tmp))
-            restored_s, added = import_backup(bak_path, q2)
+            restored_s, added = import_backup(bak_path, q2, config_path=Path(tmp) / "config.json")
             self.assertEqual(restored_s.daemon_port, 9191)
             self.assertEqual(added, 1)
             self.assertEqual(q2.get_job(job.id).max_speed_bps, 256_000)

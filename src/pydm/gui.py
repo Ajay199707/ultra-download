@@ -399,7 +399,9 @@ class _DownloadCard(ctk.CTkFrame):
         data = job.to_dict()
         pct = data["progress_pct"]
         self.title_lbl.configure(text=job.filename)
-        if job.status == "merging":
+        if job.status == "completed":
+            self.progress_bar.set(1.0)
+        elif job.status == "merging":
             self.progress_bar.set(max(0.0, min(1.0, data["merge_pct"] / 100.0)))
         else:
             self.progress_bar.set(max(0.0, min(1.0, pct / 100.0)))

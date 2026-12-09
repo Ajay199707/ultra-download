@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -191,7 +192,11 @@ async def download_social_video(
         str(ytdlp_exe),
         "--continue",
         "--yes-playlist" if allow_playlist else "--no-playlist",
+        "--encoding",
+        "utf-8",
         "--newline",
+        "--progress-delta",
+        "0.3",
         "--progress-template",
         "download:UG_PROG:%(progress.downloaded_bytes)s:%(progress.total_bytes)s:%(progress.total_bytes_estimate)s:%(progress.speed)s",
         "--ffmpeg-location",
@@ -212,7 +217,14 @@ async def download_social_video(
         cmd.extend(["-r", str(max_speed_bps)])
     cmd.append(url)
 
-    kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    t_start = time.time() - 1.0
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    kwargs: dict[str, Any] = {"env": env}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -277,5 +289,14 @@ async def download_social_video(
             cancel_task.cancel()
         if proc.returncode is None:
             proc.terminate()
+
+    if final_path is None and output_dir.is_dir():
+        media_exts = {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".mov"}
+        candidates = [
+            p for p in output_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in media_exts and p.stat().st_mtime >= t_start
+        ]
+        if candidates:
+            final_path = max(candidates, key=lambda p: p.stat().st_mtime)
 
     return final_path or output_dir

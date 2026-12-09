@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict
 from pathlib import Path
+from typing import Optional
 
 from .config import AppSettings, save_settings
 from .queue import DownloadJob, DownloadQueue
@@ -44,14 +45,18 @@ def export_backup(settings: AppSettings, queue: DownloadQueue, dest_path: Path) 
     return dest_path
 
 
-def import_backup(src_path: Path, queue: DownloadQueue) -> tuple[AppSettings, int]:
+def import_backup(
+    src_path: Path,
+    queue: DownloadQueue,
+    config_path: Optional[Path] = None,
+) -> tuple[AppSettings, int]:
     """Restore settings and merge non-duplicate jobs from a JSON backup file."""
     data = json.loads(src_path.read_text(encoding="utf-8"))
     raw_settings = data.get("settings") or {}
     defaults = asdict(AppSettings())
     defaults.update({k: v for k, v in raw_settings.items() if k in defaults})
     settings = AppSettings(**defaults)
-    save_settings(settings)
+    save_settings(settings, path=config_path)
 
     added = 0
     for item in data.get("jobs") or []:
