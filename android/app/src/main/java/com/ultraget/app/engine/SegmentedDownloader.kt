@@ -23,6 +23,7 @@ import java.io.FileOutputStream
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class SegmentedDownloader(private val context: Context) {
@@ -30,8 +31,8 @@ class SegmentedDownloader(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
     fun tempDirFor(jobId: String): File =
@@ -143,36 +144,56 @@ class SegmentedDownloader(private val context: Context) {
         val totalSize = probe.totalSize
 
         if (probe.supportsRanges && totalSize != null && totalSize > 0L) {
-            val segments = if (!existingSegments.isNullOrEmpty() &&
+            val segments = (if (!existingSegments.isNullOrEmpty() &&
                 existingSegments.sumOf { it.totalBytes } == totalSize
             ) {
                 existingSegments
             } else {
                 computeSegments(totalSize, connections)
-            }
-            onSegments(segments)
+            }).toMutableList()
+            onSegments(segments.toList())
 
             val totalDownloaded = AtomicLong(segments.sumOf { it.downloadedBytes })
             if (totalDownloaded.get() > 0) onProgress(totalDownloaded.get(), totalSize)
 
+            val activeCap = AtomicInteger(segments.size)
+            val activeWorkers = AtomicInteger(segments.size)
+            val stealLock = Any()
+
             coroutineScope {
-                segments.map { seg ->
+                segments.toList().map { initialSeg ->
                     async {
-                        downloadSegment(
-                            url = probe.finalUrl,
-                            seg = seg,
-                            partFile = File(jobDir, "${probe.filename}.part.${seg.index}"),
-                            headers = headers,
-                            maxRetries = 10
-                        ) { delta ->
-                            onProgress(totalDownloaded.addAndGet(delta), totalSize)
+                        var currentSeg: SegmentState? = initialSeg
+                        try {
+                            while (currentSeg != null) {
+                                val seg = currentSeg
+                                downloadSegment(
+                                    url = probe.finalUrl,
+                                    seg = seg,
+                                    partFile = File(jobDir, "${probe.filename}.part.${seg.index}"),
+                                    headers = headers,
+                                    maxRetries = 10,
+                                    activeCap = activeCap
+                                ) { delta ->
+                                    onProgress(totalDownloaded.addAndGet(delta), totalSize)
+                                }
+                                if (activeWorkers.get() > activeCap.get()) break
+                                currentSeg = synchronized(stealLock) {
+                                    stealSegment(segments)?.also {
+                                        onSegments(segments.toList())
+                                    }
+                                }
+                            }
+                        } finally {
+                            activeWorkers.decrementAndGet()
                         }
                     }
                 }.awaitAll()
             }
 
+            val orderedSegments = synchronized(stealLock) { segments.sortedBy { it.start } }
             val mergedFile = File(jobDir, "${probe.filename}.merged")
-            mergeParts(jobDir, probe.filename, segments, mergedFile, totalSize, onMergeProgress)
+            mergeParts(jobDir, probe.filename, orderedSegments, mergedFile, totalSize, onMergeProgress)
 
             val shaOk = expectedSha256?.let { expected ->
                 val ok = verifySha256(mergedFile, expected)
@@ -217,12 +238,39 @@ class SegmentedDownloader(private val context: Context) {
         }
     }
 
+    private fun stealSegment(
+        segments: MutableList<SegmentState>,
+        minStealBytes: Long = 512 * 1024L
+    ): SegmentState? {
+        var best: SegmentState? = null
+        var bestRem = 0L
+        for (s in segments) {
+            if (s.completed) continue
+            val rem = s.end - s.current + 1
+            if (rem > bestRem) {
+                bestRem = rem
+                best = s
+            }
+        }
+        val victim = best ?: return null
+        if (bestRem < minStealBytes * 2) return null
+
+        val mid = victim.current + (bestRem / 2)
+        val stolen = SegmentState(index = segments.size, start = mid, end = victim.end)
+        victim.end = mid - 1
+        segments.add(stolen)
+        return stolen
+    }
+
+    private class RetryAfterException(val delayMs: Long, message: String) : Exception(message)
+
     private suspend fun downloadSegment(
         url: String,
         seg: SegmentState,
         partFile: File,
         headers: Map<String, String>,
         maxRetries: Int,
+        activeCap: AtomicInteger,
         onBytes: (Long) -> Unit
     ) {
         if (seg.completed || seg.current > seg.end) {
@@ -244,6 +292,10 @@ class SegmentedDownloader(private val context: Context) {
                     .build()
 
                 client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 503) {
+                        val ra = resp.header("Retry-After")?.toLongOrNull() ?: 3L
+                        throw RetryAfterException(ra.coerceIn(1L, 30L) * 1000L, "HTTP ${resp.code}")
+                    }
                     if (resp.code !in listOf(200, 206)) error("HTTP ${resp.code}")
                     val body = resp.body ?: error("Empty segment body")
                     val append = partFile.exists() && seg.downloadedBytes > 0
@@ -254,6 +306,7 @@ class SegmentedDownloader(private val context: Context) {
                                 val read = input.read(buf)
                                 if (read == -1) break
                                 val remaining = (seg.end - seg.current + 1).toInt()
+                                if (remaining <= 0) break
                                 val toWrite = minOf(read, remaining)
                                 out.write(buf, 0, toWrite)
                                 seg.current += toWrite
@@ -267,6 +320,11 @@ class SegmentedDownloader(private val context: Context) {
                 return
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (ra: RetryAfterException) {
+                activeCap.updateAndGet { cur -> maxOf(2, cur / 2) }
+                attempt++
+                if (attempt > maxRetries) throw ra
+                delay(ra.delayMs)
             } catch (e: Exception) {
                 if (bytesInAttempt > 0L) attempt = 0 else attempt++
                 if (attempt > maxRetries) throw e

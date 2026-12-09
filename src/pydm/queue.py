@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from .config import is_within_schedule
 from .engine import DownloadPaused, download_file, sanitize_filename
 from .kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
 from .media import download_stream, is_stream_url
@@ -92,6 +93,10 @@ class DownloadQueue:
         db_path: Optional[Path] = None,
         download_dir: Optional[Path] = None,
         max_concurrent: int = 3,
+        proxy_url: Optional[str] = None,
+        scheduler_enabled: bool = False,
+        schedule_start: str = "23:00",
+        schedule_end: str = "06:00",
         on_update: Optional[Callable[[DownloadJob], None]] = None,
     ) -> None:
         self.db_path = db_path or default_db_path()
@@ -99,6 +104,10 @@ class DownloadQueue:
         self.download_dir = download_dir or (Path.home() / "Downloads")
         self.download_dir.mkdir(parents=True, exist_ok=True)
         self.max_concurrent = max(1, max_concurrent)
+        self.proxy_url = proxy_url or None
+        self.scheduler_enabled = scheduler_enabled
+        self.schedule_start = schedule_start
+        self.schedule_end = schedule_end
         self.on_update = on_update
 
         self._jobs: dict[str, DownloadJob] = {}
@@ -267,10 +276,24 @@ class DownloadQueue:
     def _active_count(self) -> int:
         return sum(1 for t in self._tasks.values() if not t.done())
 
+    def apply_schedule_tick(self) -> None:
+        """Start queued jobs inside the schedule window, or pause active ones outside it."""
+        if not self.scheduler_enabled:
+            return
+        if is_within_schedule(self.schedule_start, self.schedule_end):
+            self._schedule_next()
+        else:
+            for job in list(self._jobs.values()):
+                if job.status == "downloading":
+                    self.pause_job(job.id)
+
     def _schedule_next(self) -> None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            return
+
+        if self.scheduler_enabled and not is_within_schedule(self.schedule_start, self.schedule_end):
             return
 
         while self._active_count() < self.max_concurrent:
@@ -330,6 +353,7 @@ class DownloadQueue:
             connections=job.connections,
             max_speed_bps=job.max_speed_bps,
             expected_sha256=job.expected_sha256,
+            proxy_url=self.proxy_url,
             headers=job.headers,
         )
         try:

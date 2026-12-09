@@ -13,9 +13,13 @@ from pathlib import Path
 
 from aiohttp.test_utils import AioHTTPTestCase
 
+from datetime import datetime
+
+from pydm.config import AppSettings, is_within_schedule, load_settings, save_settings
 from pydm.engine import DownloadPaused, download_file
 from pydm.gui import _fmt_bytes, _fmt_duration
 from pydm.kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
+from pydm.updater import _version_tuple
 from pydm.media import is_stream_url, parse_hls_playlist
 from pydm.models import DownloadConfig
 from pydm.queue import DownloadQueue
@@ -181,6 +185,29 @@ seg1.ts
         )
         self.assertEqual(fname, "militaryaircraftdetectiondataset.zip")
         self.assertTrue(headers["Authorization"].startswith("Basic "))
+
+    def test_settings_persistence_and_scheduler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            s = AppSettings(
+                download_dir=tmpdir,
+                appearance_mode="light",
+                default_connections=12,
+                proxy_url="http://127.0.0.1:8080",
+                scheduler_enabled=True,
+                schedule_start="23:00",
+                schedule_end="06:00",
+            )
+            save_settings(s, cfg_path)
+            loaded = load_settings(cfg_path)
+            self.assertEqual(loaded.default_connections, 12)
+            self.assertEqual(loaded.proxy_url, "http://127.0.0.1:8080")
+            self.assertTrue(loaded.scheduler_enabled)
+
+        self.assertTrue(is_within_schedule("23:00", "06:00", datetime(2026, 1, 1, 23, 30)))
+        self.assertTrue(is_within_schedule("23:00", "06:00", datetime(2026, 1, 1, 3, 0)))
+        self.assertFalse(is_within_schedule("23:00", "06:00", datetime(2026, 1, 1, 14, 0)))
+        self.assertGreater(_version_tuple("v0.1.8"), _version_tuple("0.1.7"))
 
 
 class ServerApiTests(AioHTTPTestCase):

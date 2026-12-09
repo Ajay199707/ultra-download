@@ -51,6 +51,7 @@ class DownloadConfig:
     timeout: float = 30.0
     max_speed_bps: Optional[int] = None
     expected_sha256: Optional[str] = None
+    proxy_url: Optional[str] = None
     headers: dict[str, str] = field(default_factory=dict)
 
 

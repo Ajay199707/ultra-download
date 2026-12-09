@@ -239,6 +239,7 @@ async def _download_segment(
     cancel_event: Optional[asyncio.Event] = None,
     on_progress: Optional[ProgressCallback] = None,
     total_size: Optional[int] = None,
+    throttle_state: Optional[dict[str, int]] = None,
 ) -> None:
     """Download a single byte-range segment to its own .part.<index> file."""
     if segment.completed or segment.current > segment.end:
@@ -305,6 +306,8 @@ async def _download_segment(
         except DownloadPaused:
             raise
         except _RetryAfterError as exc:
+            if throttle_state is not None:
+                throttle_state["active_cap"] = max(2, throttle_state["active_cap"] // 2)
             attempt += 1
             if attempt > config.max_retries:
                 raise RuntimeError(
@@ -467,7 +470,11 @@ async def download_file(
     # Fast 8s read/stall timeout so hung CDN sockets recover quickly
     timeout = httpx.Timeout(connect=15.0, read=min(cfg.timeout, 8.0), write=15.0, pool=15.0)
 
-    async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
+    async with httpx.AsyncClient(
+        limits=limits,
+        timeout=timeout,
+        proxy=cfg.proxy_url or None,
+    ) as client:
         probe = await probe_url(client, url, headers=cfg.headers)
         if on_probe:
             on_probe(probe)
@@ -510,26 +517,37 @@ async def download_file(
             stop_saver = asyncio.Event()
             saver_task = asyncio.create_task(_periodic_state_saver(meta_path, probe, segments, stop_saver))
 
+            throttle_state = {
+                "active_cap": len(segments),
+                "active_workers": len(segments),
+            }
+
             async def _worker(initial_seg: Segment) -> None:
                 current_seg: Optional[Segment] = initial_seg
-                while current_seg is not None:
-                    await _download_segment(
-                        client=client,
-                        url=probe.final_url,
-                        segment=current_seg,
-                        dest=dest,
-                        config=cfg,
-                        limiter=limiter,
-                        cancel_event=cancel_event,
-                        on_progress=on_progress,
-                        total_size=probe.total_size,
-                    )
-                    current_seg = _steal_segment(segments, min_steal_bytes=max(cfg.min_segment_size, 512 * 1024))
-                    if current_seg is not None and on_segments:
-                        on_segments(segments)
+                try:
+                    while current_seg is not None:
+                        await _download_segment(
+                            client=client,
+                            url=probe.final_url,
+                            segment=current_seg,
+                            dest=dest,
+                            config=cfg,
+                            limiter=limiter,
+                            cancel_event=cancel_event,
+                            on_progress=on_progress,
+                            total_size=probe.total_size,
+                            throttle_state=throttle_state,
+                        )
+                        if throttle_state["active_workers"] > throttle_state["active_cap"]:
+                            return
+                        current_seg = _steal_segment(segments, min_steal_bytes=max(cfg.min_segment_size, 512 * 1024))
+                        if current_seg is not None and on_segments:
+                            on_segments(segments)
+                finally:
+                    throttle_state["active_workers"] = max(0, throttle_state["active_workers"] - 1)
 
             try:
-                tasks = [asyncio.create_task(_worker(seg)) for seg in segments]
+                tasks = [asyncio.create_task(_worker(seg)) for seg in list(segments)]
                 try:
                     await asyncio.gather(*tasks)
                 except BaseException:

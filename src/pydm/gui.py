@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -22,10 +23,12 @@ try:
 except Exception:  # pragma: no cover
     pystray = None
 
+from .config import AppSettings, is_within_schedule, load_settings, save_settings
 from .kaggle import load_kaggle_credentials, parse_kaggle_dataset_url, save_kaggle_credentials
 from .queue import DownloadJob, DownloadQueue
 from .ratelimit import parse_speed_limit
 from .server import serve_daemon
+from .updater import UpdateInfo, check_for_updates
 
 
 def _fmt_bytes(num: Optional[int | float]) -> str:
@@ -415,7 +418,8 @@ class PyDMApp:
     def __init__(self, root: ctk.CTk, port: int = 9090) -> None:
         self.root = root
         self.port = port
-        ctk.set_appearance_mode("dark")
+        self.settings: AppSettings = load_settings()
+        ctk.set_appearance_mode(self.settings.appearance_mode or "dark")
         ctk.set_default_color_theme("blue")
 
         self.root.title("UltraGet")
@@ -436,7 +440,14 @@ class PyDMApp:
         self.root.minsize(680, 420)
 
         self.loop = asyncio.new_event_loop()
-        self.queue = DownloadQueue()
+        self.queue = DownloadQueue(
+            download_dir=self.settings.resolved_download_dir(),
+            max_concurrent=self.settings.max_concurrent,
+            proxy_url=self.settings.proxy_url or None,
+            scheduler_enabled=self.settings.scheduler_enabled,
+            schedule_start=self.settings.schedule_start,
+            schedule_end=self.settings.schedule_end,
+        )
         self._bg_thread = threading.Thread(target=self._run_async_loop, daemon=True)
         self._bg_thread.start()
 
@@ -444,9 +455,10 @@ class PyDMApp:
         self._cards: dict[str, _DownloadCard] = {}
         self._speed_history: deque[float] = deque([0.0] * 60, maxlen=60)
         self._last_clipboard: str = ""
-        self._watch_clipboard = ctk.BooleanVar(value=False)
+        self._watch_clipboard = ctk.BooleanVar(value=self.settings.watch_clipboard)
         self._auto_action = ctk.StringVar(value="Off")
         self._had_active = False
+        self._schedule_tick_counter = 0
         self._notified_completed: set[str] = {
             j.id for j in self.queue.list_jobs() if j.status == "completed"
         }
@@ -456,6 +468,7 @@ class PyDMApp:
         self._build_ui()
         self._start_tray()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
+        self.root.after(2500, self._check_updates_silently)
         self._refresh_ui()
 
     def _run_async_loop(self) -> None:
@@ -549,12 +562,13 @@ class PyDMApp:
             font=ctk.CTkFont(size=11),
             switch_width=32,
             switch_height=16,
+            command=self._on_clipboard_toggle,
         )
         clip_sw.pack(anchor="w", pady=(0, 8))
 
         self.theme_btn = ctk.CTkButton(
             bottom_side,
-            text="Light Mode",
+            text="Dark Mode" if (self.settings.appearance_mode or "dark").lower() == "light" else "Light Mode",
             height=26,
             corner_radius=6,
             fg_color=("#e2e8f0", "#131b2e"),
@@ -565,18 +579,18 @@ class PyDMApp:
         )
         self.theme_btn.pack(fill="x", pady=(0, 5))
 
-        folder_btn = ctk.CTkButton(
+        settings_btn = ctk.CTkButton(
             bottom_side,
-            text="Save Folder",
+            text="Settings",
             height=26,
             corner_radius=6,
             fg_color=("#e2e8f0", "#131b2e"),
             hover_color=("#cbd5e1", "#1e293b"),
             text_color=("#0f172a", "#cbd5e1"),
             font=ctk.CTkFont(size=11),
-            command=self._choose_folder,
+            command=self._open_settings_dialog,
         )
-        folder_btn.pack(fill="x")
+        settings_btn.pack(fill="x")
 
         # --- Main Content Area ---
         main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=("#f8fafc", "#0d1321"))
@@ -634,21 +648,30 @@ class PyDMApp:
                 btn.configure(fg_color="transparent")
         self._rebuild_visible_cards()
 
+    def _on_clipboard_toggle(self) -> None:
+        self.settings.watch_clipboard = bool(self._watch_clipboard.get())
+        save_settings(self.settings)
+
     def _toggle_theme(self) -> None:
         current = ctk.get_appearance_mode()
         if current == "Dark":
             ctk.set_appearance_mode("light")
+            self.settings.appearance_mode = "light"
             self.theme_btn.configure(text="Dark Mode")
             self.graph_canvas.configure(bg="#ffffff")
         else:
             ctk.set_appearance_mode("dark")
+            self.settings.appearance_mode = "dark"
             self.theme_btn.configure(text="Light Mode")
             self.graph_canvas.configure(bg="#131b2e")
+        save_settings(self.settings)
 
     def _choose_folder(self) -> None:
         chosen = filedialog.askdirectory(initialdir=str(self.queue.download_dir))
         if chosen:
             self.queue.download_dir = Path(chosen)
+            self.settings.download_dir = chosen
+            save_settings(self.settings)
             messagebox.showinfo("Save Folder Updated", f"Downloads will be saved to:\n{chosen}", parent=self.root)
 
     def _open_add_dialog(self, prefill_url: str = "") -> None:
@@ -675,11 +698,11 @@ class PyDMApp:
         )
 
         ctk.CTkLabel(dlg, text="Connections:").grid(row=2, column=0, padx=16, pady=6, sticky="w")
-        conn_var = ctk.StringVar(value="8")
+        conn_var = ctk.StringVar(value=str(self.settings.default_connections))
         ctk.CTkEntry(dlg, textvariable=conn_var, width=80).grid(row=2, column=1, pady=6, sticky="w")
 
         ctk.CTkLabel(dlg, text="Max Speed (e.g. 2M):").grid(row=3, column=0, padx=16, pady=6, sticky="w")
-        speed_var = ctk.StringVar(value="")
+        speed_var = ctk.StringVar(value=self.settings.default_max_speed)
         ctk.CTkEntry(dlg, textvariable=speed_var, width=120, placeholder_text="Unlimited").grid(
             row=3, column=1, pady=6, sticky="w"
         )
@@ -990,7 +1013,271 @@ class PyDMApp:
             lbl.configure(text=f"All downloads finished.\n{action} in {secs['val']} seconds...")
             dlg.after(1000, tick)
 
+    def _open_settings_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("UltraGet Settings")
+        dlg.geometry("480x400")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(dlg, text="Save Folder:").grid(row=0, column=0, padx=16, pady=(16, 6), sticky="w")
+        dir_var = ctk.StringVar(value=str(self.queue.download_dir))
+        ctk.CTkEntry(dlg, textvariable=dir_var).grid(row=0, column=1, padx=(0, 6), pady=(16, 6), sticky="ew")
+        ctk.CTkButton(
+            dlg,
+            text="Browse",
+            width=70,
+            command=lambda: dir_var.set(filedialog.askdirectory(initialdir=dir_var.get()) or dir_var.get()),
+        ).grid(row=0, column=2, padx=(0, 16), pady=(16, 6))
+
+        ctk.CTkLabel(dlg, text="Default Connections:").grid(row=1, column=0, padx=16, pady=6, sticky="w")
+        conns_var = ctk.StringVar(value=str(self.settings.default_connections))
+        ctk.CTkEntry(dlg, textvariable=conns_var, width=80).grid(row=1, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Max Concurrent Jobs:").grid(row=2, column=0, padx=16, pady=6, sticky="w")
+        conc_var = ctk.StringVar(value=str(self.settings.max_concurrent))
+        ctk.CTkEntry(dlg, textvariable=conc_var, width=80).grid(row=2, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Default Max Speed:").grid(row=3, column=0, padx=16, pady=6, sticky="w")
+        spd_var = ctk.StringVar(value=self.settings.default_max_speed)
+        ctk.CTkEntry(dlg, textvariable=spd_var, width=120, placeholder_text="e.g. 5M").grid(row=3, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Proxy URL (optional):").grid(row=4, column=0, padx=16, pady=6, sticky="w")
+        proxy_var = ctk.StringVar(value=self.settings.proxy_url)
+        ctk.CTkEntry(dlg, textvariable=proxy_var, placeholder_text="http://127.0.0.1:8080 or socks5://...").grid(
+            row=4, column=1, columnspan=2, padx=(0, 16), pady=6, sticky="ew"
+        )
+
+        sched_var = ctk.BooleanVar(value=self.settings.scheduler_enabled)
+        ctk.CTkSwitch(dlg, text="Enable Download Scheduler (HH:MM)", variable=sched_var).grid(
+            row=5, column=0, columnspan=2, padx=16, pady=(10, 4), sticky="w"
+        )
+
+        sched_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        sched_row.grid(row=6, column=0, columnspan=3, padx=16, pady=4, sticky="w")
+        ctk.CTkLabel(sched_row, text="Start:").pack(side="left")
+        start_var = ctk.StringVar(value=self.settings.schedule_start)
+        ctk.CTkEntry(sched_row, textvariable=start_var, width=70).pack(side="left", padx=(6, 16))
+        ctk.CTkLabel(sched_row, text="Stop:").pack(side="left")
+        end_var = ctk.StringVar(value=self.settings.schedule_end)
+        ctk.CTkEntry(sched_row, textvariable=end_var, width=70).pack(side="left", padx=(6, 0))
+
+        def save_all() -> None:
+            try:
+                conns = max(1, min(16, int(conns_var.get().strip() or "8")))
+                conc = max(1, min(10, int(conc_var.get().strip() or "3")))
+                parse_speed_limit(spd_var.get().strip() or None)
+                if sched_var.get():
+                    is_within_schedule(start_var.get(), end_var.get())
+            except ValueError as exc:
+                messagebox.showerror("Invalid Setting", str(exc), parent=dlg)
+                return
+
+            self.settings.download_dir = dir_var.get().strip()
+            self.settings.default_connections = conns
+            self.settings.max_concurrent = conc
+            self.settings.default_max_speed = spd_var.get().strip()
+            self.settings.proxy_url = proxy_var.get().strip()
+            self.settings.scheduler_enabled = bool(sched_var.get())
+            self.settings.schedule_start = start_var.get().strip()
+            self.settings.schedule_end = end_var.get().strip()
+            save_settings(self.settings)
+
+            self.queue.download_dir = self.settings.resolved_download_dir()
+            self.queue.max_concurrent = conc
+            self.queue.proxy_url = self.settings.proxy_url or None
+            self.queue.scheduler_enabled = self.settings.scheduler_enabled
+            self.queue.schedule_start = self.settings.schedule_start
+            self.queue.schedule_end = self.settings.schedule_end
+            self.loop.call_soon_threadsafe(self.queue.apply_schedule_tick)
+            dlg.destroy()
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=7, column=0, columnspan=3, padx=16, pady=(18, 12), sticky="ew")
+        ctk.CTkButton(
+            btn_row,
+            text="Check for Updates",
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=lambda: self._check_updates_manual(dlg),
+        ).pack(side="left")
+        ctk.CTkButton(btn_row, text="Save", command=save_all).pack(side="right")
+        ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
+            side="right", padx=(0, 8)
+        )
+
+    def _check_updates_silently(self) -> None:
+        async def _check() -> None:
+            try:
+                info = await check_for_updates(proxy_url=self.settings.proxy_url or None)
+                if info:
+                    self.root.after(0, lambda: self._prompt_update(info))
+            except Exception:
+                pass
+
+        asyncio.run_coroutine_threadsafe(_check(), self.loop)
+
+    def _check_updates_manual(self, parent) -> None:
+        async def _check() -> None:
+            try:
+                info = await check_for_updates(proxy_url=self.settings.proxy_url or None)
+                if info:
+                    self.root.after(0, lambda: self._prompt_update(info, parent))
+                else:
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showinfo("Up to Date", "You are running the latest version of UltraGet.", parent=parent),
+                    )
+            except Exception as exc:
+                self.root.after(
+                    0,
+                    lambda: messagebox.showerror("Update Check Failed", str(exc), parent=parent),
+                )
+
+        asyncio.run_coroutine_threadsafe(_check(), self.loop)
+
+    def _prompt_update(self, info: UpdateInfo, parent=None) -> None:
+        if messagebox.askyesno(
+            "Update Available",
+            f"UltraGet {info.latest_version} is available on GitHub.\nOpen the download page?",
+            parent=parent or self.root,
+        ):
+            webbrowser.open(info.exe_url or info.release_url)
+
         dlg.after(1000, tick)
+
+    def _open_settings_dialog(self) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("UltraGet Settings")
+        dlg.geometry("480x400")
+        dlg.transient(self.root)
+        dlg.grab_set()
+        dlg.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(dlg, text="Save Folder:").grid(row=0, column=0, padx=16, pady=(16, 6), sticky="w")
+        dir_var = ctk.StringVar(value=str(self.queue.download_dir))
+        ctk.CTkEntry(dlg, textvariable=dir_var).grid(row=0, column=1, padx=(0, 6), pady=(16, 6), sticky="ew")
+        ctk.CTkButton(
+            dlg,
+            text="Browse",
+            width=70,
+            command=lambda: dir_var.set(filedialog.askdirectory(initialdir=dir_var.get()) or dir_var.get()),
+        ).grid(row=0, column=2, padx=(0, 16), pady=(16, 6))
+
+        ctk.CTkLabel(dlg, text="Default Connections:").grid(row=1, column=0, padx=16, pady=6, sticky="w")
+        conns_var = ctk.StringVar(value=str(self.settings.default_connections))
+        ctk.CTkEntry(dlg, textvariable=conns_var, width=80).grid(row=1, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Max Concurrent Jobs:").grid(row=2, column=0, padx=16, pady=6, sticky="w")
+        conc_var = ctk.StringVar(value=str(self.settings.max_concurrent))
+        ctk.CTkEntry(dlg, textvariable=conc_var, width=80).grid(row=2, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Default Max Speed:").grid(row=3, column=0, padx=16, pady=6, sticky="w")
+        spd_var = ctk.StringVar(value=self.settings.default_max_speed)
+        ctk.CTkEntry(dlg, textvariable=spd_var, width=120, placeholder_text="e.g. 5M").grid(row=3, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Proxy URL (optional):").grid(row=4, column=0, padx=16, pady=6, sticky="w")
+        proxy_var = ctk.StringVar(value=self.settings.proxy_url)
+        ctk.CTkEntry(dlg, textvariable=proxy_var, placeholder_text="http://127.0.0.1:8080 or socks5://...").grid(
+            row=4, column=1, columnspan=2, padx=(0, 16), pady=6, sticky="ew"
+        )
+
+        sched_var = ctk.BooleanVar(value=self.settings.scheduler_enabled)
+        ctk.CTkSwitch(dlg, text="Enable Download Scheduler (HH:MM)", variable=sched_var).grid(
+            row=5, column=0, columnspan=2, padx=16, pady=(10, 4), sticky="w"
+        )
+
+        sched_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        sched_row.grid(row=6, column=0, columnspan=3, padx=16, pady=4, sticky="w")
+        ctk.CTkLabel(sched_row, text="Start:").pack(side="left")
+        start_var = ctk.StringVar(value=self.settings.schedule_start)
+        ctk.CTkEntry(sched_row, textvariable=start_var, width=70).pack(side="left", padx=(6, 16))
+        ctk.CTkLabel(sched_row, text="Stop:").pack(side="left")
+        end_var = ctk.StringVar(value=self.settings.schedule_end)
+        ctk.CTkEntry(sched_row, textvariable=end_var, width=70).pack(side="left", padx=(6, 0))
+
+        def save_all() -> None:
+            try:
+                conns = max(1, min(16, int(conns_var.get().strip() or "8")))
+                conc = max(1, min(10, int(conc_var.get().strip() or "3")))
+                parse_speed_limit(spd_var.get().strip() or None)
+                if sched_var.get():
+                    is_within_schedule(start_var.get(), end_var.get())
+            except ValueError as exc:
+                messagebox.showerror("Invalid Setting", str(exc), parent=dlg)
+                return
+
+            self.settings.download_dir = dir_var.get().strip()
+            self.settings.default_connections = conns
+            self.settings.max_concurrent = conc
+            self.settings.default_max_speed = spd_var.get().strip()
+            self.settings.proxy_url = proxy_var.get().strip()
+            self.settings.scheduler_enabled = bool(sched_var.get())
+            self.settings.schedule_start = start_var.get().strip()
+            self.settings.schedule_end = end_var.get().strip()
+            save_settings(self.settings)
+
+            self.queue.download_dir = self.settings.resolved_download_dir()
+            self.queue.max_concurrent = conc
+            self.queue.proxy_url = self.settings.proxy_url or None
+            self.queue.scheduler_enabled = self.settings.scheduler_enabled
+            self.queue.schedule_start = self.settings.schedule_start
+            self.queue.schedule_end = self.settings.schedule_end
+            self.loop.call_soon_threadsafe(self.queue.apply_schedule_tick)
+            dlg.destroy()
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=7, column=0, columnspan=3, padx=16, pady=(18, 12), sticky="ew")
+        ctk.CTkButton(
+            btn_row,
+            text="Check for Updates",
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=lambda: self._check_updates_manual(dlg),
+        ).pack(side="left")
+        ctk.CTkButton(btn_row, text="Save", command=save_all).pack(side="right")
+        ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
+            side="right", padx=(0, 8)
+        )
+
+    def _check_updates_silently(self) -> None:
+        async def _check() -> None:
+            try:
+                info = await check_for_updates(proxy_url=self.settings.proxy_url or None)
+                if info:
+                    self.root.after(0, lambda: self._prompt_update(info))
+            except Exception:
+                pass
+
+        asyncio.run_coroutine_threadsafe(_check(), self.loop)
+
+    def _check_updates_manual(self, parent) -> None:
+        async def _check() -> None:
+            try:
+                info = await check_for_updates(proxy_url=self.settings.proxy_url or None)
+                if info:
+                    self.root.after(0, lambda: self._prompt_update(info, parent))
+                else:
+                    self.root.after(
+                        0,
+                        lambda: messagebox.showinfo("Up to Date", "You are running the latest version of UltraGet.", parent=parent),
+                    )
+            except Exception as exc:
+                self.root.after(
+                    0,
+                    lambda: messagebox.showerror("Update Check Failed", str(exc), parent=parent),
+                )
+
+        asyncio.run_coroutine_threadsafe(_check(), self.loop)
+
+    def _prompt_update(self, info: UpdateInfo, parent=None) -> None:
+        if messagebox.askyesno(
+            "Update Available",
+            f"UltraGet {info.latest_version} is available on GitHub.\nOpen the download page?",
+            parent=parent or self.root,
+        ):
+            webbrowser.open(info.exe_url or info.release_url)
 
     def _rebuild_visible_cards(self) -> None:
         for card in self._cards.values():
@@ -1100,6 +1387,10 @@ class PyDMApp:
                 else:
                     card.update_from_job(job)
                 card.grid(row=row_idx, column=0, sticky="ew", padx=4, pady=5)
+
+        self._schedule_tick_counter += 1
+        if self._schedule_tick_counter % 15 == 0 and self.queue.scheduler_enabled:
+            self.loop.call_soon_threadsafe(self.queue.apply_schedule_tick)
 
         self._check_clipboard()
         self.root.after(300, self._refresh_ui)

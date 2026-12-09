@@ -12,7 +12,7 @@ enum class DownloadStatus {
 data class SegmentState(
     val index: Int,
     val start: Long,
-    val end: Long,
+    @Volatile var end: Long,
     @Volatile var current: Long = start,
     @Volatile var completed: Boolean = false
 ) {
