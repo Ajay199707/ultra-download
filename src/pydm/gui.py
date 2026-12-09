@@ -29,7 +29,7 @@ from .profiles import parse_cookies_txt
 from .queue import DownloadJob, DownloadQueue
 from .ratelimit import parse_speed_limit
 from .server import serve_daemon
-from .torrent import is_torrent_url
+from .torrent import is_torrent_url, parse_torrent_bytes
 from .updater import UpdateInfo, check_for_updates
 
 
@@ -354,11 +354,16 @@ class _DownloadCard(ctk.CTkFrame):
             meta = f"Merging parts... {data['merge_pct']:.1f}%  •  {_fmt_bytes(job.total_bytes)}"
         elif job.status == "completed":
             sha_badge = "  •  SHA-256 Verified" if job.sha256_verified else ""
+            scan_badge = (
+                "  •  Scan Clean"
+                if job.scan_status == "clean"
+                else ("  •  THREAT DETECTED" if job.scan_status == "threat" else "")
+            )
             if job.elapsed_seconds is not None and job.elapsed_seconds > 0 and job.total_bytes:
                 avg_bps = job.total_bytes / job.elapsed_seconds
-                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}  •  Done in {_fmt_duration(job.elapsed_seconds)} ({_fmt_bytes(avg_bps)}/s avg){sha_badge}"
+                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}  •  Done in {_fmt_duration(job.elapsed_seconds)} ({_fmt_bytes(avg_bps)}/s avg){sha_badge}{scan_badge}"
             else:
-                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}{sha_badge}"
+                meta = f"100.0%  •  {_fmt_bytes(job.total_bytes)}{sha_badge}{scan_badge}"
         elif job.status == "failed" and job.error:
             err_short = job.error if len(job.error) <= 75 else job.error[:72] + "..."
             meta = f"{pct:.1f}%  •  {size_part}  •  {err_short}"
@@ -457,6 +462,7 @@ class PyDMApp:
             day_speed_bps=day_bps,
             auto_categorize=self.settings.auto_categorize,
             auto_extract_archives=self.settings.auto_extract_archives,
+            auto_defender_scan=self.settings.auto_defender_scan,
             site_profiles=self.settings.site_profiles,
         )
         self._bg_thread = threading.Thread(target=self._run_async_loop, daemon=True)
@@ -701,21 +707,45 @@ class PyDMApp:
     def _open_add_dialog(self, prefill_url: str = "") -> None:
         dlg = ctk.CTkToplevel(self.root)
         dlg.title("New Download")
-        dlg.geometry("520x325")
+        dlg.geometry("560x375")
         dlg.transient(self.root)
         dlg.grab_set()
 
         dlg.grid_columnconfigure(1, weight=1)
+        selected_torrent_files: dict[str, Optional[list[int]]] = {"indices": None}
 
         ctk.CTkLabel(dlg, text="Download URL:", font=ctk.CTkFont(size=13, weight="bold")).grid(
             row=0, column=0, padx=16, pady=(20, 6), sticky="w"
         )
         url_var = ctk.StringVar(value=prefill_url)
         url_entry = ctk.CTkEntry(
-            dlg, textvariable=url_var, placeholder_text="https://example.com/file.zip, .m3u8, or magnet:?"
+            dlg, textvariable=url_var, placeholder_text="https://..., YouTube, .m3u8, magnet:?, or .torrent"
         )
-        url_entry.grid(row=0, column=1, columnspan=2, padx=(0, 16), pady=(20, 6), sticky="ew")
+        url_entry.grid(row=0, column=1, padx=(0, 6), pady=(20, 6), sticky="ew")
         url_entry.focus_set()
+
+        def browse_torrent() -> None:
+            fp = filedialog.askopenfilename(
+                title="Select .torrent file",
+                filetypes=[("Torrent files", "*.torrent"), ("All files", "*.*")],
+                parent=dlg,
+            )
+            if not fp:
+                return
+            url_var.set(fp)
+            try:
+                meta = parse_torrent_bytes(Path(fp).read_bytes())
+                if not name_var.get().strip():
+                    name_var.set(meta["name"])
+                files = meta.get("files") or []
+                if len(files) > 1:
+                    selected_torrent_files["indices"] = self._pick_torrent_files(dlg, files)
+            except Exception as exc:
+                messagebox.showerror("Torrent Error", str(exc), parent=dlg)
+
+        ctk.CTkButton(dlg, text=".torrent", width=72, command=browse_torrent).grid(
+            row=0, column=2, padx=(0, 16), pady=(20, 6)
+        )
 
         ctk.CTkLabel(dlg, text="Filename (optional):").grid(row=1, column=0, padx=16, pady=6, sticky="w")
         name_var = ctk.StringVar()
@@ -727,16 +757,22 @@ class PyDMApp:
         conn_var = ctk.StringVar(value=str(self.settings.default_connections))
         ctk.CTkEntry(dlg, textvariable=conn_var, width=80).grid(row=2, column=1, pady=6, sticky="w")
 
-        ctk.CTkLabel(dlg, text="Max Speed (e.g. 2M):").grid(row=3, column=0, padx=16, pady=6, sticky="w")
+        ctk.CTkLabel(dlg, text="Video / Stream Quality:").grid(row=3, column=0, padx=16, pady=6, sticky="w")
+        quality_var = ctk.StringVar(value="best")
+        ctk.CTkOptionMenu(
+            dlg, values=["best", "1080p", "720p", "480p", "audio"], variable=quality_var, width=120
+        ).grid(row=3, column=1, pady=6, sticky="w")
+
+        ctk.CTkLabel(dlg, text="Max Speed (e.g. 2M):").grid(row=4, column=0, padx=16, pady=6, sticky="w")
         speed_var = ctk.StringVar(value=self.settings.default_max_speed)
         ctk.CTkEntry(dlg, textvariable=speed_var, width=120, placeholder_text="Unlimited").grid(
-            row=3, column=1, pady=6, sticky="w"
+            row=4, column=1, pady=6, sticky="w"
         )
 
-        ctk.CTkLabel(dlg, text="SHA-256 (optional):").grid(row=4, column=0, padx=16, pady=6, sticky="w")
+        ctk.CTkLabel(dlg, text="SHA-256 (optional):").grid(row=5, column=0, padx=16, pady=6, sticky="w")
         sha_var = ctk.StringVar(value="")
         ctk.CTkEntry(dlg, textvariable=sha_var, placeholder_text="64-character hex checksum to verify").grid(
-            row=4, column=1, columnspan=2, padx=(0, 16), pady=6, sticky="ew"
+            row=5, column=1, columnspan=2, padx=(0, 16), pady=6, sticky="ew"
         )
 
         def submit() -> None:
@@ -784,6 +820,8 @@ class PyDMApp:
                     ):
                         return
 
+            q_choice = quality_var.get().strip() or "best"
+            sel_files = selected_torrent_files["indices"]
             self.loop.call_soon_threadsafe(
                 lambda: self.queue.add_job(
                     url=url,
@@ -791,16 +829,56 @@ class PyDMApp:
                     connections=conns,
                     max_speed_bps=max_bps,
                     expected_sha256=sha_val,
+                    quality=q_choice,
+                    selected_files=sel_files,
                 )
             )
             dlg.destroy()
 
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        btn_row.grid(row=5, column=0, columnspan=3, padx=16, pady=(18, 12), sticky="e")
+        btn_row.grid(row=6, column=0, columnspan=3, padx=16, pady=(16, 12), sticky="e")
         ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
             side="left", padx=(0, 8)
         )
         ctk.CTkButton(btn_row, text="Start Download", command=submit).pack(side="left")
+
+    def _pick_torrent_files(self, parent, files: list[dict]) -> Optional[list[int]]:
+        """Show a checklist dialog to select which files inside a .torrent to download."""
+        sub = ctk.CTkToplevel(parent)
+        sub.title("Select Torrent Files")
+        sub.geometry("460x360")
+        sub.transient(parent)
+        sub.grab_set()
+        sub.grid_columnconfigure(0, weight=1)
+        sub.grid_rowconfigure(0, weight=1)
+
+        sf = ctk.CTkScrollableFrame(sub)
+        sf.grid(row=0, column=0, padx=12, pady=(12, 6), sticky="nsew")
+        vars_list: list[tuple[int, ctk.BooleanVar]] = []
+        for f in files:
+            var = ctk.BooleanVar(value=True)
+            vars_list.append((int(f["index"]), var))
+            ctk.CTkCheckBox(
+                sf,
+                text=f"{f['path']} ({_fmt_bytes(f['length'])})",
+                variable=var,
+            ).pack(anchor="w", pady=2)
+
+        chosen: dict[str, Optional[list[int]]] = {"res": None}
+
+        def confirm() -> None:
+            picked = [idx for idx, v in vars_list if v.get()]
+            chosen["res"] = picked if picked and len(picked) < len(vars_list) else None
+            sub.destroy()
+
+        btn_f = ctk.CTkFrame(sub, fg_color="transparent")
+        btn_f.grid(row=1, column=0, padx=12, pady=(4, 12), sticky="e")
+        ctk.CTkButton(btn_f, text="Download All", fg_color="transparent", border_width=1, command=sub.destroy).pack(
+            side="left", padx=(0, 8)
+        )
+        ctk.CTkButton(btn_f, text="Use Selected", command=confirm).pack(side="left")
+        parent.wait_window(sub)
+        return chosen["res"]
 
     def _prompt_kaggle_credentials(self, parent) -> bool:
         """Ask the user for Kaggle API credentials once and save to ~/.kaggle/kaggle.json."""
@@ -1104,13 +1182,18 @@ class PyDMApp:
             row=6, column=0, columnspan=3, padx=16, pady=4, sticky="w"
         )
 
+        scan_var = ctk.BooleanVar(value=self.settings.auto_defender_scan)
+        ctk.CTkSwitch(dlg, text="Auto-scan downloaded files with Windows Defender", variable=scan_var).grid(
+            row=7, column=0, columnspan=3, padx=16, pady=4, sticky="w"
+        )
+
         sched_var = ctk.BooleanVar(value=self.settings.scheduler_enabled)
         ctk.CTkSwitch(dlg, text="Enable Download Scheduler (HH:MM)", variable=sched_var).grid(
-            row=7, column=0, columnspan=3, padx=16, pady=(8, 4), sticky="w"
+            row=8, column=0, columnspan=3, padx=16, pady=(8, 4), sticky="w"
         )
 
         sched_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        sched_row.grid(row=8, column=0, columnspan=3, padx=16, pady=4, sticky="w")
+        sched_row.grid(row=9, column=0, columnspan=3, padx=16, pady=4, sticky="w")
         ctk.CTkLabel(sched_row, text="Fast Start:").pack(side="left")
         start_var = ctk.StringVar(value=self.settings.schedule_start)
         ctk.CTkEntry(sched_row, textvariable=start_var, width=68).pack(side="left", padx=(6, 12))
@@ -1119,7 +1202,7 @@ class PyDMApp:
         ctk.CTkEntry(sched_row, textvariable=end_var, width=68).pack(side="left", padx=(6, 12))
 
         mode_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        mode_row.grid(row=9, column=0, columnspan=3, padx=16, pady=4, sticky="w")
+        mode_row.grid(row=10, column=0, columnspan=3, padx=16, pady=4, sticky="w")
         ctk.CTkLabel(mode_row, text="Outside Window:").pack(side="left")
         mode_var = ctk.StringVar(value=self.settings.scheduler_mode or "pause_outside")
         ctk.CTkOptionMenu(mode_row, values=["pause_outside", "bandwidth_profile"], variable=mode_var, width=155).pack(
@@ -1130,7 +1213,7 @@ class PyDMApp:
         ctk.CTkEntry(mode_row, textvariable=day_spd_var, width=70).pack(side="left", padx=(6, 0))
 
         extra_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        extra_row.grid(row=10, column=0, columnspan=3, padx=16, pady=(10, 4), sticky="ew")
+        extra_row.grid(row=11, column=0, columnspan=3, padx=16, pady=(10, 4), sticky="ew")
         ctk.CTkButton(
             extra_row,
             text="Site Profiles / cookies.txt",
@@ -1165,6 +1248,7 @@ class PyDMApp:
             self.settings.proxy_url = proxy_var.get().strip()
             self.settings.auto_categorize = bool(cat_var.get())
             self.settings.auto_extract_archives = bool(ext_var.get())
+            self.settings.auto_defender_scan = bool(scan_var.get())
             self.settings.scheduler_enabled = bool(sched_var.get())
             self.settings.scheduler_mode = mode_var.get().strip()
             self.settings.schedule_start = start_var.get().strip()
@@ -1177,6 +1261,7 @@ class PyDMApp:
             self.queue.proxy_url = self.settings.proxy_url or None
             self.queue.auto_categorize = self.settings.auto_categorize
             self.queue.auto_extract_archives = self.settings.auto_extract_archives
+            self.queue.auto_defender_scan = self.settings.auto_defender_scan
             self.queue.scheduler_enabled = self.settings.scheduler_enabled
             self.queue.scheduler_mode = self.settings.scheduler_mode
             self.queue.schedule_start = self.settings.schedule_start
@@ -1186,7 +1271,7 @@ class PyDMApp:
             dlg.destroy()
 
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        btn_row.grid(row=11, column=0, columnspan=3, padx=16, pady=(16, 12), sticky="ew")
+        btn_row.grid(row=12, column=0, columnspan=3, padx=16, pady=(14, 12), sticky="ew")
         ctk.CTkButton(
             btn_row,
             text="Check for Updates",

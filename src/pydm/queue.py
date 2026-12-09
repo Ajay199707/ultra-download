@@ -16,13 +16,16 @@ from typing import Callable, Optional
 from .categories import categorize_filename, safe_extract_zip
 from .config import is_within_schedule
 from .engine import DownloadPaused, download_file, sanitize_filename
+from .gdrive import is_gdrive_url, resolve_gdrive_download
 from .kaggle import parse_kaggle_dataset_url, resolve_kaggle_download
 from .media import download_stream, is_stream_url
 from .models import DownloadConfig, ProbeResult, Segment
 from .profiles import match_site_headers
 from .ratelimit import TokenBucketLimiter
+from .scanner import scan_with_defender
 from .state import load_state, save_state, state_path_for, temp_dir_for
 from .torrent import download_torrent, is_torrent_url, parse_magnet
+from .video import download_social_video, is_social_video_url
 
 
 @dataclass
@@ -46,6 +49,9 @@ class DownloadJob:
     merge_pct: float = 0.0
     expected_sha256: Optional[str] = None
     sha256_verified: Optional[bool] = None
+    quality: str = "best"
+    selected_files: Optional[list[int]] = None
+    scan_status: Optional[str] = None
     live_segments: list[Segment] = field(default_factory=list, repr=False)
     is_single_stream: Optional[bool] = field(default=None, repr=False)
 
@@ -82,6 +88,7 @@ class DownloadJob:
             "elapsed_seconds": round(self.elapsed_seconds, 2) if self.elapsed_seconds is not None else None,
             "expected_sha256": self.expected_sha256,
             "sha256_verified": self.sha256_verified,
+            "scan_status": self.scan_status,
         }
 
 
@@ -105,6 +112,7 @@ class DownloadQueue:
         day_speed_bps: Optional[int] = None,
         auto_categorize: bool = False,
         auto_extract_archives: bool = False,
+        auto_defender_scan: bool = False,
         site_profiles: Optional[dict[str, dict[str, str]]] = None,
         on_update: Optional[Callable[[DownloadJob], None]] = None,
     ) -> None:
@@ -121,6 +129,7 @@ class DownloadQueue:
         self.day_speed_bps = day_speed_bps
         self.auto_categorize = auto_categorize
         self.auto_extract_archives = auto_extract_archives
+        self.auto_defender_scan = auto_defender_scan
         self.site_profiles: dict[str, dict[str, str]] = dict(site_profiles or {})
         self.on_update = on_update
 
@@ -277,6 +286,8 @@ class DownloadQueue:
         max_speed_bps: Optional[int] = None,
         expected_sha256: Optional[str] = None,
         headers: Optional[dict[str, str]] = None,
+        quality: str = "best",
+        selected_files: Optional[list[int]] = None,
         auto_start: bool = True,
     ) -> DownloadJob:
         job_id = uuid.uuid4().hex[:10]
@@ -307,6 +318,8 @@ class DownloadQueue:
             max_speed_bps=max_speed_bps,
             expected_sha256=(expected_sha256.strip().lower() if expected_sha256 else None),
             headers=merged_headers,
+            quality=quality or "best",
+            selected_files=selected_files,
         )
         self._jobs[job_id] = job
         self._save_job(job)
@@ -431,6 +444,50 @@ class DownloadQueue:
             headers=job.headers,
         )
         try:
+            if is_gdrive_url(job.url):
+                resolved_url, gd_name, gd_headers = await resolve_gdrive_download(job.url, proxy_url=self.proxy_url)
+                job.url = resolved_url
+                if gd_name and (job.filename.startswith("download_") or job.filename in ("uc", "open", "view")):
+                    job.filename = sanitize_filename(gd_name)
+                    job.output_path = str(self._resolve_dest_path(job.filename))
+                job.headers.update(gd_headers)
+                cfg.headers = job.headers
+                self._save_job(job)
+
+            if is_social_video_url(job.url):
+                t0 = time.perf_counter()
+
+                def on_vid_progress(dl: int, tot: Optional[int], spd: float) -> None:
+                    job.downloaded_bytes = dl
+                    if tot:
+                        job.total_bytes = tot
+                    job.speed_bps = spd
+                    if self.on_update:
+                        self.on_update(job)
+
+                out_dir = Path(job.output_path).parent
+                res_path = await download_social_video(
+                    url=job.url,
+                    output_dir=out_dir,
+                    quality=job.quality,
+                    connections=job.connections,
+                    cancel_event=cancel_ev,
+                    proxy_url=self.proxy_url,
+                    max_speed_bps=eff_speed,
+                    on_progress=on_vid_progress,
+                )
+                if res_path.is_file():
+                    job.output_path = str(res_path)
+                    job.filename = res_path.name
+                    job.total_bytes = res_path.stat().st_size
+                    job.downloaded_bytes = job.total_bytes
+                job.status = "completed"
+                job.merge_pct = 100.0
+                job.elapsed_seconds = time.perf_counter() - t0
+                job.speed_bps = 0.0
+                self._save_job(job)
+                return
+
             if is_torrent_url(job.url):
                 t0 = time.perf_counter()
 
@@ -449,6 +506,7 @@ class DownloadQueue:
                     cancel_event=cancel_ev,
                     max_speed_bps=eff_speed,
                     proxy_url=self.proxy_url,
+                    selected_files=job.selected_files,
                     on_progress=on_tor_progress,
                 )
                 job.output_path = str(res_path)
@@ -461,8 +519,9 @@ class DownloadQueue:
 
             if is_stream_url(job.url):
                 out_p = Path(job.output_path)
+                target_ext = ".mp3" if job.quality.lower() == "audio" else ".mp4"
                 if out_p.suffix.lower() in (".m3u8", ".mpd", ""):
-                    out_p = out_p.with_suffix(".mp4")
+                    out_p = out_p.with_suffix(target_ext)
                     job.filename = out_p.name
                     job.output_path = str(out_p)
                     self._save_job(job)
@@ -475,13 +534,16 @@ class DownloadQueue:
                     if self.on_update:
                         self.on_update(job)
 
-                await download_stream(
+                out_p = await download_stream(
                     url=job.url,
                     output_path=out_p,
                     connections=job.connections,
                     headers=job.headers,
+                    quality=job.quality,
                     on_segment_done=on_stream_seg,
                 )
+                job.output_path = str(out_p)
+                job.filename = out_p.name
                 job.status = "completed"
                 job.total_bytes = out_p.stat().st_size if out_p.exists() else job.total_bytes
                 job.downloaded_bytes = job.total_bytes or 0
@@ -504,7 +566,12 @@ class DownloadQueue:
             )
             job.output_path = str(res.output_path)
             job.filename = res.output_path.name
-            if self.auto_extract_archives and res.output_path.suffix.lower() == ".zip" and res.sha256_verified is not False:
+            if self.auto_defender_scan:
+                scan_st, scan_detail = await scan_with_defender(res.output_path)
+                job.scan_status = scan_st
+                if scan_st == "threat":
+                    job.error = scan_detail
+            if self.auto_extract_archives and res.output_path.suffix.lower() == ".zip" and res.sha256_verified is not False and job.scan_status != "threat":
                 try:
                     safe_extract_zip(res.output_path)
                 except Exception as ext_exc:

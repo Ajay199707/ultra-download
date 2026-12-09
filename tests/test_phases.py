@@ -329,6 +329,55 @@ class Phase6FeaturesTests(unittest.TestCase):
             self.assertEqual(job.headers.get("Authorization"), "Bearer tok")
             self.assertIsNotNone(q.find_duplicate("https://example.com/archive.zip"))
 
+    def test_gdrive_and_social_video_and_multifile_torrent_and_hls_labels(self) -> None:
+        from pydm.gdrive import _parse_confirm_form, extract_gdrive_file_id, is_gdrive_url
+        from pydm.media import parse_hls_playlist
+        from pydm.scanner import scan_with_defender
+        from pydm.torrent import parse_torrent_bytes
+        from pydm.video import _format_selector, is_social_video_url
+
+        gd = "https://drive.google.com/file/d/1AbCDefGhIjK_123/view?usp=sharing"
+        self.assertTrue(is_gdrive_url(gd))
+        self.assertEqual(extract_gdrive_file_id(gd), "1AbCDefGhIjK_123")
+        html_doc = (
+            '<form id="download-form" action="https://drive.usercontent.google.com/download" method="get">'
+            '<input type="hidden" name="id" value="1AbCDefGhIjK_123">'
+            '<input type="hidden" name="confirm" value="t">'
+            '<input type="hidden" name="uuid" value="u-99"></form>'
+        )
+        resolved = _parse_confirm_form(html_doc, "1AbCDefGhIjK_123")
+        self.assertIn("confirm=t", resolved or "")
+        self.assertIn("uuid=u-99", resolved or "")
+
+        self.assertTrue(is_social_video_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(is_social_video_url("https://youtu.be/dQw4w9WgXcQ"))
+        self.assertFalse(is_social_video_url("https://example.com/file.zip"))
+        self.assertIn("mp3", _format_selector("audio"))
+        self.assertIn("height<=720", " ".join(_format_selector("720p")))
+
+        m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\n"
+            "1080.m3u8\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n"
+            "720.m3u8\n"
+        )
+        pl = parse_hls_playlist(m3u8, "https://cdn.example.com/master.m3u8")
+        self.assertEqual(pl.variant_labels[0][1], "1080p")
+        self.assertEqual(pl.variant_labels[1][1], "720p")
+
+        multi_tor = (
+            b"d4:infod5:filesld6:lengthi100e4:pathl5:a.txteed6:lengthi200e4:pathl3:dir5:b.bineee"
+            b"4:name6:bundle12:piece lengthi16384e6:pieces0:ee"
+        )
+        tmeta = parse_torrent_bytes(multi_tor)
+        self.assertEqual(tmeta["total_size"], 300)
+        self.assertEqual(len(tmeta["files"]), 2)
+        self.assertEqual(tmeta["files"][1]["path"], "dir/b.bin")
+
+        st, _ = asyncio.run(scan_with_defender(Path("notes.txt")))
+        self.assertEqual(st, "skipped")
+
 
 if __name__ == "__main__":
     unittest.main()

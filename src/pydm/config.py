@@ -31,6 +31,7 @@ class AppSettings:
     day_speed_limit: str = "2M"
     auto_categorize: bool = False
     auto_extract_archives: bool = False
+    auto_defender_scan: bool = False
     site_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def resolved_download_dir(self) -> Path:

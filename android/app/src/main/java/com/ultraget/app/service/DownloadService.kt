@@ -11,6 +11,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.ultraget.app.engine.KaggleResolver
 import com.ultraget.app.engine.SegmentedDownloader
+import com.ultraget.app.engine.SiteProfileStore
 import com.ultraget.app.model.DownloadJob
 import com.ultraget.app.model.DownloadStatus
 import kotlinx.coroutines.CancellationException
@@ -77,14 +78,14 @@ class DownloadService : Service() {
         val id = UUID.randomUUID().toString().take(8)
         var targetUrl = rawUrl.trim()
         var name = downloader.sanitizeFilename(targetUrl.substringBefore('?').substringAfterLast('/').ifBlank { "download_$id.bin" })
-        var headers = emptyMap<String, String>()
+        var headers = SiteProfileStore.matchHeaders(applicationContext, targetUrl)
 
         if (KaggleResolver.parseDatasetUrl(targetUrl) != null) {
             val resolved = KaggleResolver.resolve(applicationContext, targetUrl)
             if (resolved != null) {
                 targetUrl = resolved.first
                 name = resolved.second
-                headers = resolved.third
+                headers = headers + resolved.third
             }
         }
 

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import os
 import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+import zipfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urljoin, urlparse
@@ -21,9 +24,41 @@ def is_stream_url(url: str) -> bool:
     return path.endswith(".m3u8") or path.endswith(".mpd")
 
 
+def ffmpeg_bin_path() -> Path:
+    return Path.home() / ".pydm" / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+
+
 def find_ffmpeg() -> Optional[str]:
-    """Return path to ffmpeg executable if available on PATH."""
-    return shutil.which("ffmpeg")
+    """Return path to ffmpeg executable if available on PATH or ~/.pydm/bin."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    local = ffmpeg_bin_path()
+    if local.exists():
+        return str(local)
+    return None
+
+
+async def ensure_ffmpeg() -> str:
+    """Return path to ffmpeg, auto-downloading a Windows binary if missing."""
+    existing = find_ffmpeg()
+    if existing:
+        return existing
+    if os.name != "nt":
+        raise RuntimeError("ffmpeg was not found on PATH. Install FFmpeg to mux HLS/DASH streams.")
+
+    dest = ffmpeg_bin_path()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    url = "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-win-64.zip"
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+            for member in zf.namelist():
+                if member.lower().endswith("ffmpeg.exe"):
+                    dest.write_bytes(zf.read(member))
+                    return str(dest)
+    raise RuntimeError("ffmpeg.exe not found in downloaded archive.")
 
 
 @dataclass
@@ -34,20 +69,25 @@ class HlsPlaylist:
     variants: list[tuple[int, str]]  # (bandwidth, absolute_url)
     segments: list[str]
     init_segment: Optional[str] = None
+    variant_labels: list[tuple[int, str, str]] = field(default_factory=list)  # (bw, height_label, url)
 
 
 def parse_hls_playlist(content: str, base_url: str) -> HlsPlaylist:
     """Parse an HLS master or media playlist into absolute URLs."""
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
     variants: list[tuple[int, str]] = []
+    variant_labels: list[tuple[int, str, str]] = []
     segments: list[str] = []
     init_segment: Optional[str] = None
 
     pending_bw: Optional[int] = None
+    pending_res: str = ""
     for line in lines:
         if line.startswith("#EXT-X-STREAM-INF:"):
             match = re.search(r"BANDWIDTH=(\d+)", line)
             pending_bw = int(match.group(1)) if match else 0
+            res_m = re.search(r"RESOLUTION=\d+x(\d+)", line)
+            pending_res = f"{res_m.group(1)}p" if res_m else ""
         elif line.startswith("#EXT-X-MAP:"):
             match = re.search(r'URI="([^"]+)"', line)
             if match:
@@ -58,7 +98,9 @@ def parse_hls_playlist(content: str, base_url: str) -> HlsPlaylist:
             abs_url = urljoin(base_url, line)
             if pending_bw is not None:
                 variants.append((pending_bw, abs_url))
+                variant_labels.append((pending_bw, pending_res, abs_url))
                 pending_bw = None
+                pending_res = ""
             else:
                 segments.append(abs_url)
 
@@ -67,6 +109,7 @@ def parse_hls_playlist(content: str, base_url: str) -> HlsPlaylist:
         variants=sorted(variants, key=lambda v: v[0], reverse=True),
         segments=segments,
         init_segment=init_segment,
+        variant_labels=sorted(variant_labels, key=lambda v: v[0], reverse=True),
     )
 
 
@@ -105,10 +148,17 @@ async def download_stream(
     connections: int = 8,
     headers: Optional[dict[str, str]] = None,
     audio_only: bool = False,
+    quality: str = "best",
     on_status: Optional[Callable[[str], None]] = None,
     on_segment_done: Optional[Callable[[int, int], None]] = None,
 ) -> Path:
     """Download an HLS (.m3u8) or DASH (.mpd) stream and mux with ffmpeg."""
+    await ensure_ffmpeg()
+    if quality.lower() == "audio":
+        audio_only = True
+        if output_path.suffix.lower() != ".mp3":
+            output_path = output_path.with_suffix(".mp3")
+
     req_headers = dict(headers or {})
     output_path.parent.mkdir(parents=True, exist_ok=True)
     path_lower = urlparse(url).path.lower()
@@ -126,8 +176,22 @@ async def download_stream(
 
         if playlist.is_master:
             best_bw, best_url = playlist.variants[0]
+            q_lower = quality.lower().strip()
+            if q_lower in ("1080p", "720p", "480p") and playlist.variant_labels:
+                target_h = int(q_lower.rstrip("p"))
+                matching = [
+                    (bw, lbl, u)
+                    for bw, lbl, u in playlist.variant_labels
+                    if lbl.endswith("p") and int(lbl.rstrip("p")) <= target_h
+                ]
+                if matching:
+                    best_bw, _lbl, best_url = matching[0]
+            elif q_lower == "audio" and playlist.variants:
+                # Lowest bandwidth is sufficient when extracting audio only
+                best_bw, best_url = playlist.variants[-1]
+
             if on_status:
-                on_status(f"Selected highest bandwidth variant ({best_bw // 1000} kbps)")
+                on_status(f"Selected stream variant ({best_bw // 1000} kbps)")
             sub_resp = await client.get(best_url, headers=req_headers)
             sub_resp.raise_for_status()
             playlist = parse_hls_playlist(sub_resp.text, str(sub_resp.url))

@@ -16,12 +16,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ultraget.app.engine.KaggleResolver
+import com.ultraget.app.engine.SiteProfileStore
 import com.ultraget.app.model.DownloadJob
 import com.ultraget.app.model.DownloadStatus
 import com.ultraget.app.model.SegmentState
@@ -69,9 +71,12 @@ fun UltraGetScreen(
     onUpdateUrl: (String, String) -> Unit,
     onRemove: (String) -> Unit
 ) {
+    val context = LocalContext.current
     var selectedFilter by remember { mutableStateOf("ALL") }
+    var searchQuery by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var showBatchDialog by remember { mutableStateOf(false) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
     var prefillUrl by remember { mutableStateOf("") }
     var updateUrlTarget by remember { mutableStateOf<DownloadJob?>(null) }
     var kagglePromptCallback by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -84,14 +89,16 @@ fun UltraGetScreen(
         }
     }
 
-    val filtered = remember(jobs, selectedFilter) {
-        when (selectedFilter) {
+    val filtered = remember(jobs, selectedFilter, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        val byTab = when (selectedFilter) {
             "ACTIVE" -> jobs.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.MERGING || it.status == DownloadStatus.QUEUED }
             "PAUSED" -> jobs.filter { it.status == DownloadStatus.PAUSED }
             "DONE" -> jobs.filter { it.status == DownloadStatus.COMPLETED }
             "FAILED" -> jobs.filter { it.status == DownloadStatus.FAILED }
             else -> jobs
         }
+        if (q.isBlank()) byTab else byTab.filter { it.filename.lowercase().contains(q) || it.url.lowercase().contains(q) }
     }
 
     val totalSpeed = jobs.filter { it.status == DownloadStatus.DOWNLOADING }.sumOf { it.speedBps }
@@ -115,6 +122,9 @@ fun UltraGetScreen(
                     TextButton(onClick = { showBatchDialog = true }) {
                         Text("+ Batch", color = CyanAccent, fontWeight = FontWeight.SemiBold)
                     }
+                    TextButton(onClick = { showSettingsDialog = true }) {
+                        Text("Settings", color = MutedText, fontSize = 12.sp)
+                    }
                 }
             )
         },
@@ -134,6 +144,14 @@ fun UltraGetScreen(
                 .padding(padding)
                 .padding(horizontal = 12.dp, vertical = 8.dp)
         ) {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search downloads...", fontSize = 13.sp, color = MutedText) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val tabs = listOf("ALL" to "All", "ACTIVE" to "Active", "PAUSED" to "Paused", "DONE" to "Done", "FAILED" to "Failed")
                 items(tabs) { (key, label) ->
@@ -229,6 +247,42 @@ fun UltraGetScreen(
                 onSaveKaggleCreds(user, key)
                 kagglePromptCallback = null
                 pending()
+            }
+        )
+    }
+
+    if (showSettingsDialog) {
+        var autoCat by remember { mutableStateOf(SiteProfileStore.isAutoCategorize(context)) }
+        var domain by remember { mutableStateOf("") }
+        var auth by remember { mutableStateOf("") }
+        var cookie by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showSettingsDialog = false },
+            containerColor = CardBg,
+            title = { Text("UltraGet Settings", color = Color.White, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = autoCat, onCheckedChange = { autoCat = it })
+                        Text("Auto-categorize downloads", color = Color.White, fontSize = 13.sp)
+                    }
+                    Text("Add Site Profile (optional)", color = CyanAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(value = domain, onValueChange = { domain = it }, label = { Text("Domain (e.g. huggingface.co)") }, singleLine = true)
+                    OutlinedTextField(value = auth, onValueChange = { auth = it }, label = { Text("Authorization header") }, singleLine = true)
+                    OutlinedTextField(value = cookie, onValueChange = { cookie = it }, label = { Text("Cookie header") }, singleLine = true)
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    SiteProfileStore.setAutoCategorize(context, autoCat)
+                    if (domain.isNotBlank()) {
+                        SiteProfileStore.saveDomainProfile(context, domain, auth, cookie)
+                    }
+                    showSettingsDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSettingsDialog = false }) { Text("Cancel", color = MutedText) }
             }
         )
     }

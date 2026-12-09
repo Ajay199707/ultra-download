@@ -78,18 +78,25 @@ def parse_magnet(uri: str) -> dict[str, Any]:
 
 
 def parse_torrent_bytes(data: bytes) -> dict[str, Any]:
-    """Parse a .torrent file's bencoded bytes for name and total size."""
+    """Parse a .torrent file's bencoded bytes for name, total size, and file list."""
     meta = bdecode(data)
     if not isinstance(meta, dict) or b"info" not in meta:
         raise ValueError("Invalid .torrent metadata: missing info dict")
     info = meta[b"info"]
     name_raw = info.get(b"name.utf-8") or info.get(b"name") or b"torrent_download"
     name = name_raw.decode("utf-8", errors="replace")
+    files: list[dict[str, Any]] = []
     if b"files" in info:
-        total_size = sum(int(f.get(b"length", 0)) for f in info[b"files"])
+        total_size = 0
+        for idx, f in enumerate(info[b"files"], start=1):
+            length = int(f.get(b"length", 0))
+            total_size += length
+            parts = [p.decode("utf-8", errors="replace") for p in (f.get(b"path.utf-8") or f.get(b"path") or [])]
+            files.append({"index": idx, "path": "/".join(parts) or f"file_{idx}", "length": length})
     else:
         total_size = int(info.get(b"length", 0))
-    return {"name": name, "total_size": total_size}
+        files.append({"index": 1, "path": name, "length": total_size})
+    return {"name": name, "total_size": total_size, "files": files}
 
 
 def aria2c_bin_path() -> Path:
@@ -166,6 +173,7 @@ async def download_torrent(
     cancel_event: Optional[asyncio.Event] = None,
     max_speed_bps: Optional[int] = None,
     proxy_url: Optional[str] = None,
+    selected_files: Optional[list[int]] = None,
     on_progress: Optional[Callable[[int, Optional[int], float], None]] = None,
 ) -> Path:
     """Download a magnet URI or .torrent using aria2c with live progress & pause support."""
@@ -181,6 +189,8 @@ async def download_torrent(
         "--allow-overwrite=true",
         "--file-allocation=none",
     ]
+    if selected_files:
+        cmd.append(f"--select-file={','.join(str(i) for i in selected_files)}")
     if max_speed_bps and max_speed_bps > 0:
         cmd.append(f"--max-overall-download-limit={max_speed_bps}")
     if proxy_url:
