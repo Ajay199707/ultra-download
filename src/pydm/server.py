@@ -10,6 +10,7 @@ from aiohttp import web
 from . import __version__
 from .queue import DownloadQueue
 from .ratelimit import parse_speed_limit
+from .winreg_helper import register_native_messaging_host
 
 
 QUEUE_KEY = web.AppKey("queue", DownloadQueue)
@@ -97,7 +98,19 @@ def create_app(queue: DownloadQueue, api_token: Optional[str] = None) -> web.App
             return web.json_response({"error": "Job not found"}, status=404)
         return web.json_response({"status": "deleted"})
 
+    async def register_extension(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+        ext_id = str(body.get("extension_id") or "").strip()
+        if not ext_id:
+            return web.json_response({"error": "extension_id is required"}, status=400)
+        manifest_path = register_native_messaging_host(ext_id)
+        return web.json_response({"status": "registered", "manifest": str(manifest_path)})
+
     app.router.add_get("/api/health", health)
+    app.router.add_post("/api/register-extension", register_extension)
     app.router.add_get("/api/downloads", list_downloads)
     app.router.add_post("/api/downloads", add_download)
     app.router.add_post("/api/downloads/{job_id}/pause", pause_download)

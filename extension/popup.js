@@ -15,6 +15,11 @@ async function refreshStatus() {
     badge.textContent = "Online";
     badge.classList.add("online");
     statusText.textContent = `Active downloads: ${active}`;
+    fetch(`${base}/api/register-extension`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ extension_id: chrome.runtime.id }),
+    }).catch(() => {});
   } catch {
     badge.textContent = "Offline";
     badge.classList.remove("online");

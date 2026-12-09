@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 if os.name == "nt":
@@ -74,3 +76,52 @@ def register_magnet_handler(enabled: bool) -> None:
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _MAGNET_CMD_KEY)
         except OSError:
             pass
+
+
+_NM_HOST_NAME = "com.ultraget.host"
+_NM_REG_PATHS = (
+    rf"Software\Google\Chrome\NativeMessagingHosts\{_NM_HOST_NAME}",
+    rf"Software\Microsoft\Edge\NativeMessagingHosts\{_NM_HOST_NAME}",
+)
+
+
+def register_native_messaging_host(extension_id: str) -> Path:
+    """Register Chrome/Edge Native Messaging host so the extension can auto-launch UltraGet."""
+    clean_id = extension_id.strip()
+    base_dir = Path.home() / ".pydm"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = base_dir / f"{_NM_HOST_NAME}.json"
+
+    if getattr(sys, "frozen", False):
+        host_path = str(Path(sys.executable))
+    else:
+        bat = base_dir / "ultraget_native_host.bat"
+        bat.write_text(f'@echo off\r\n"{sys.executable}" -m pydm.gui --native-host\r\n', encoding="utf-8")
+        host_path = str(bat)
+
+    # Preserve any previously registered extension IDs
+    origins: list[str] = []
+    if manifest_path.exists():
+        try:
+            old = json.loads(manifest_path.read_text(encoding="utf-8"))
+            origins = [o for o in old.get("allowed_origins", []) if isinstance(o, str)]
+        except Exception:
+            pass
+    target_origin = f"chrome-extension://{clean_id}/"
+    if clean_id and target_origin not in origins:
+        origins.append(target_origin)
+
+    manifest = {
+        "name": _NM_HOST_NAME,
+        "description": "UltraGet Native Messaging Host",
+        "path": host_path,
+        "type": "stdio",
+        "allowed_origins": origins,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    if winreg is not None:
+        for reg_path in _NM_REG_PATHS:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+                winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path))
+    return manifest_path

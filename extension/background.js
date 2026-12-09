@@ -1,5 +1,7 @@
 const DEFAULT_PORT = 9090;
+const NATIVE_HOST = "com.ultraget.host";
 const tabMediaMap = new Map();
+let registeredExt = false;
 
 async function getDaemonBase() {
   const { daemonPort = DEFAULT_PORT } = await chrome.storage.local.get("daemonPort");
@@ -10,10 +12,34 @@ async function isDaemonOnline() {
   try {
     const base = await getDaemonBase();
     const res = await fetch(`${base}/api/health`, { method: "GET" });
+    if (res.ok && !registeredExt) {
+      registeredExt = true;
+      fetch(`${base}/api/register-extension`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extension_id: chrome.runtime.id }),
+      }).catch(() => {});
+    }
     return res.ok;
   } catch {
     return false;
   }
+}
+
+async function ensureDaemonRunning() {
+  if (await isDaemonOnline()) return true;
+  try {
+    await new Promise((resolve) => {
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "launch" }, () => resolve());
+    });
+  } catch {
+    return false;
+  }
+  for (let i = 0; i < 12; i++) {
+    await new Promise((r) => setTimeout(r, 400));
+    if (await isDaemonOnline()) return true;
+  }
+  return false;
 }
 
 async function getCookieHeader(url) {
@@ -27,6 +53,10 @@ async function getCookieHeader(url) {
 }
 
 async function sendToUltraGet({ url, filename, referrer, quality }) {
+  const ok = await ensureDaemonRunning();
+  if (!ok) {
+    throw new Error("UltraGet is offline. Open UltraGet once to enable auto-launch.");
+  }
   const cookieHeader = await getCookieHeader(url);
   const headers = {
     "User-Agent": navigator.userAgent,
@@ -97,7 +127,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
       return;
     }
 
-    const online = await isDaemonOnline();
+    const online = await ensureDaemonRunning();
     if (!online) {
       suggest();
       return;
