@@ -512,6 +512,10 @@ class DownloadQueue:
                         self.on_update(job)
 
                 out_dir = Path(job.output_path).parent
+                if self.auto_categorize:
+                    cat = "Audio" if job.quality.lower() == "audio" else "Videos"
+                    out_dir = self.download_dir / cat
+                    out_dir.mkdir(parents=True, exist_ok=True)
                 res_path = await download_social_video(
                     url=job.url,
                     output_dir=out_dir,
@@ -569,7 +573,7 @@ class DownloadQueue:
                 out_p = Path(job.output_path)
                 target_ext = ".mp3" if job.quality.lower() == "audio" else ".mp4"
                 if out_p.suffix.lower() in (".m3u8", ".mpd", ""):
-                    out_p = out_p.with_suffix(target_ext)
+                    out_p = self._resolve_dest_path(out_p.with_suffix(target_ext).name)
                     job.filename = out_p.name
                     job.output_path = str(out_p)
                     self._save_job(job)

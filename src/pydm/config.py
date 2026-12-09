@@ -30,7 +30,7 @@ class AppSettings:
     schedule_start: str = "23:00"
     schedule_end: str = "06:00"
     day_speed_limit: str = "2M"
-    auto_categorize: bool = False
+    auto_categorize: bool = True
     auto_extract_archives: bool = False
     auto_defender_scan: bool = False
     auto_sha256_sidecar: bool = True
