@@ -2089,9 +2089,11 @@ def main() -> int:
     url_arg = next((a for a in args if a != "--minimized" and (a.startswith(("http://", "https://", "magnet:?")) or is_torrent_url(a))), None)
 
     root = ctk.CTk()
+    if minimized:
+        root.withdraw()
     app = PyDMApp(root)
     if minimized:
-        root.after(150, root.withdraw)
+        root.after(50, root.withdraw)
     if url_arg:
         root.after(400, lambda u=url_arg: app._open_add_dialog(prefill_url=u))
     root.mainloop()
