@@ -195,6 +195,7 @@ async def download_social_video(
         "--encoding",
         "utf-8",
         "--newline",
+        "--progress",
         "--progress-delta",
         "0.3",
         "--progress-template",
