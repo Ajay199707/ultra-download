@@ -2062,28 +2062,37 @@ def _handle_native_host() -> int:
     import json
     import struct
 
-    raw_len = sys.stdin.buffer.read(4)
-    if len(raw_len) == 4:
-        msg_len = struct.unpack("<I", raw_len)[0]
-        if 0 < msg_len < 1024 * 1024:
-            sys.stdin.buffer.read(msg_len)
+    if getattr(sys, "stdin", None) and getattr(sys.stdin, "buffer", None):
+        raw_len = sys.stdin.buffer.read(4)
+        if len(raw_len) == 4:
+            msg_len = struct.unpack("<I", raw_len)[0]
+            if 0 < msg_len < 1024 * 1024:
+                sys.stdin.buffer.read(msg_len)
 
     cmd = [sys.executable, "--minimized"] if getattr(sys, "frozen", False) else [sys.executable, "-m", "pydm.gui", "--minimized"]
     flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     try:
-        subprocess.Popen(cmd, creationflags=flags if sys.platform == "win32" else 0, close_fds=True)
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags if sys.platform == "win32" else 0,
+            close_fds=True,
+        )
     except Exception:
         pass
 
-    reply = json.dumps({"ok": True}).encode("utf-8")
-    sys.stdout.buffer.write(struct.pack("<I", len(reply)) + reply)
-    sys.stdout.buffer.flush()
+    if getattr(sys, "stdout", None) and getattr(sys.stdout, "buffer", None):
+        reply = json.dumps({"ok": True}).encode("utf-8")
+        sys.stdout.buffer.write(struct.pack("<I", len(reply)) + reply)
+        sys.stdout.buffer.flush()
     return 0
 
 
 def main() -> int:
     args = sys.argv[1:]
-    if "--native-host" in args:
+    if "--native-host" in args or any(a.startswith("chrome-extension://") for a in args):
         return _handle_native_host()
     minimized = "--minimized" in args
     url_arg = next((a for a in args if a != "--minimized" and (a.startswith(("http://", "https://", "magnet:?")) or is_torrent_url(a))), None)
