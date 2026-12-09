@@ -44,6 +44,21 @@ async function sendToUltraGet({ url, filename, referrer, quality }) {
   return res.json();
 }
 
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.create({
+    id: "ultraget-download",
+    title: "Download with UltraGet",
+    contexts: ["link", "video", "audio"],
+  });
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== "ultraget-download") return;
+  const targetUrl = info.linkUrl || info.srcUrl;
+  if (!targetUrl) return;
+  sendToUltraGet({ url: targetUrl, referrer: tab?.url || "" }).catch(() => {});
+});
+
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
@@ -54,6 +69,8 @@ chrome.webRequest.onBeforeRequest.addListener(
         list.unshift(details.url);
         if (list.length > 5) list.pop();
         tabMediaMap.set(details.tabId, list);
+        chrome.action.setBadgeText({ tabId: details.tabId, text: String(list.length) });
+        chrome.action.setBadgeBackgroundColor({ tabId: details.tabId, color: "#0284c7" });
       }
     }
   },

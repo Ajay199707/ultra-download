@@ -1118,6 +1118,7 @@ class PyDMApp:
                 pass
             self._tray_icon = None
         try:
+            self.loop.call_soon_threadsafe(self.queue.pause_all)
             self.loop.call_soon_threadsafe(self.loop.stop)
         except Exception:
             pass
@@ -1401,9 +1402,27 @@ class PyDMApp:
             auth_var.set("")
             cookie_var.set("")
 
+        def delete_profile() -> None:
+            dom = dom_var.get().strip().lower().lstrip(".")
+            if not dom or dom not in self.settings.site_profiles:
+                messagebox.showerror("Not Found", "Enter a saved domain name to delete.", parent=dlg)
+                return
+            self.settings.site_profiles.pop(dom, None)
+            save_settings(self.settings)
+            self.queue.site_profiles = dict(self.settings.site_profiles)
+            status_lbl.configure(text=f"Saved domains: {', '.join(sorted(self.settings.site_profiles.keys())) or 'None'}")
+            dom_var.set("")
+
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
         btn_row.grid(row=4, column=0, columnspan=2, padx=14, pady=(18, 12), sticky="ew")
         ctk.CTkButton(btn_row, text="Import cookies.txt", command=import_cookies_file).pack(side="left")
+        ctk.CTkButton(
+            btn_row,
+            text="Delete Domain",
+            fg_color=("#dc2626", "#991b1b"),
+            hover_color=("#b91c1c", "#7f1d1d"),
+            command=delete_profile,
+        ).pack(side="left", padx=(8, 0))
         ctk.CTkButton(btn_row, text="Close", fg_color="transparent", border_width=1, command=dlg.destroy).pack(side="right")
         ctk.CTkButton(btn_row, text="Save Domain", command=save_profile).pack(side="right", padx=(0, 8))
 
@@ -1474,12 +1493,42 @@ class PyDMApp:
                 )
             dlg.destroy()
 
+        def test_tg() -> None:
+            tok = tok_var.get().strip()
+            cid = cid_var.get().strip()
+            if not tok or not cid:
+                messagebox.showerror("Missing Fields", "Enter both Bot Token and Chat ID.", parent=dlg)
+                return
+
+            async def _send() -> None:
+                ok = await send_telegram_message(
+                    tok, cid, "UltraGet test message!", proxy_url=self.settings.proxy_url or None
+                )
+                self.root.after(
+                    0,
+                    lambda: (
+                        messagebox.showinfo("Success", "Test message sent to Telegram!", parent=dlg)
+                        if ok
+                        else messagebox.showerror("Failed", "Could not send message. Check Token & Chat ID.", parent=dlg)
+                    ),
+                )
+
+            asyncio.run_coroutine_threadsafe(_send(), self.loop)
+
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        btn_row.grid(row=3, column=0, columnspan=2, padx=14, pady=(18, 12), sticky="e")
+        btn_row.grid(row=3, column=0, columnspan=2, padx=14, pady=(18, 12), sticky="ew")
+        ctk.CTkButton(
+            btn_row,
+            text="Test",
+            width=70,
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=test_tg,
+        ).pack(side="left")
+        ctk.CTkButton(btn_row, text="Save", command=save_tg).pack(side="right")
         ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
-            side="left", padx=(0, 8)
+            side="right", padx=(0, 8)
         )
-        ctk.CTkButton(btn_row, text="Save", command=save_tg).pack(side="left")
 
     def _poll_telegram(self) -> None:
         if self.settings.telegram_enabled and self.settings.telegram_bot_token and self.settings.telegram_chat_id:

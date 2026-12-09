@@ -151,6 +151,7 @@ async def download_stream(
     quality: str = "best",
     on_status: Optional[Callable[[str], None]] = None,
     on_segment_done: Optional[Callable[[int, int], None]] = None,
+    on_bytes: Optional[Callable[[int], None]] = None,
 ) -> Path:
     """Download an HLS (.m3u8) or DASH (.mpd) stream and mux with ffmpeg."""
     await ensure_ffmpeg()
@@ -218,10 +219,25 @@ async def download_stream(
                 nonlocal completed
                 seg_file = tmp / f"seg_{idx:06d}.ts"
                 async with sem:
-                    seg_resp = await client.get(seg_url, headers=req_headers)
-                    seg_resp.raise_for_status()
-                    data = (init_bytes + seg_resp.content) if (idx == 0 and init_bytes) else seg_resp.content
+                    last_err: Optional[Exception] = None
+                    seg_bytes = b""
+                    for attempt in range(3):
+                        try:
+                            seg_resp = await client.get(seg_url, headers=req_headers)
+                            seg_resp.raise_for_status()
+                            seg_bytes = seg_resp.content
+                            break
+                        except Exception as exc:
+                            last_err = exc
+                            if attempt < 2:
+                                await asyncio.sleep(0.5 * (attempt + 1))
+                    else:
+                        assert last_err is not None
+                        raise last_err
+                    data = (init_bytes + seg_bytes) if (idx == 0 and init_bytes) else seg_bytes
                     seg_file.write_bytes(data)
+                    if on_bytes:
+                        on_bytes(len(data))
                 completed += 1
                 if on_segment_done:
                     on_segment_done(completed, total_segs)

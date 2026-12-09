@@ -112,6 +112,7 @@ async def download_social_video(
 
     cmd = [
         str(ytdlp_exe),
+        "--continue",
         "--no-playlist",
         "--newline",
         "--ffmpeg-location",

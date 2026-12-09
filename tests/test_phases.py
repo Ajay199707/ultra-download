@@ -396,6 +396,23 @@ class Phase6FeaturesTests(unittest.TestCase):
             q.set_global_speed_limit(None)
             self.assertEqual(q._effective_speed_bps(job), 5_000_000)
 
+    def test_sqlite_persists_quality_and_scan_status(self) -> None:
+        from pydm.queue import DownloadQueue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "q.db"
+            q1 = DownloadQueue(db_path=db, download_dir=Path(tmp))
+            job = q1.add_job("https://example.com/vid.mp4", quality="720p", auto_start=False)
+            job.scan_status = "clean"
+            q1._save_job(job)
+
+            q2 = DownloadQueue(db_path=db, download_dir=Path(tmp))
+            loaded = q2.get_job(job.id)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded.quality, "720p")
+            self.assertEqual(loaded.scan_status, "clean")
+
 
 if __name__ == "__main__":
     unittest.main()

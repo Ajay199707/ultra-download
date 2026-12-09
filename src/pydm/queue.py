@@ -167,7 +167,9 @@ class DownloadQueue:
                     created_at REAL NOT NULL,
                     elapsed_seconds REAL,
                     expected_sha256 TEXT,
-                    sha256_verified INTEGER
+                    sha256_verified INTEGER,
+                    quality TEXT NOT NULL DEFAULT 'best',
+                    scan_status TEXT
                 )
                 """
             )
@@ -175,6 +177,8 @@ class DownloadQueue:
                 "ALTER TABLE jobs ADD COLUMN elapsed_seconds REAL",
                 "ALTER TABLE jobs ADD COLUMN expected_sha256 TEXT",
                 "ALTER TABLE jobs ADD COLUMN sha256_verified INTEGER",
+                "ALTER TABLE jobs ADD COLUMN quality TEXT NOT NULL DEFAULT 'best'",
+                "ALTER TABLE jobs ADD COLUMN scan_status TEXT",
             ):
                 try:
                     conn.execute(col_sql)
@@ -187,7 +191,7 @@ class DownloadQueue:
             rows = conn.execute(
                 "SELECT id, url, output_path, filename, status, total_bytes, downloaded_bytes, "
                 "connections, max_speed_bps, headers_json, error, created_at, elapsed_seconds, "
-                "expected_sha256, sha256_verified "
+                "expected_sha256, sha256_verified, quality, scan_status "
                 "FROM jobs ORDER BY created_at DESC"
             ).fetchall()
         for r in rows:
@@ -208,6 +212,8 @@ class DownloadQueue:
                 elapsed_seconds=r[12],
                 expected_sha256=r[13],
                 sha256_verified=(bool(r[14]) if r[14] is not None else None),
+                quality=(r[15] or "best"),
+                scan_status=r[16],
             )
 
     def _save_job(self, job: DownloadJob) -> None:
@@ -216,8 +222,8 @@ class DownloadQueue:
                 """
                 INSERT INTO jobs (id, url, output_path, filename, status, total_bytes, downloaded_bytes,
                                   connections, max_speed_bps, headers_json, error, created_at,
-                                  elapsed_seconds, expected_sha256, sha256_verified)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  elapsed_seconds, expected_sha256, sha256_verified, quality, scan_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url=excluded.url,
                     output_path=excluded.output_path,
@@ -231,7 +237,9 @@ class DownloadQueue:
                     error=excluded.error,
                     elapsed_seconds=excluded.elapsed_seconds,
                     expected_sha256=excluded.expected_sha256,
-                    sha256_verified=excluded.sha256_verified
+                    sha256_verified=excluded.sha256_verified,
+                    quality=excluded.quality,
+                    scan_status=excluded.scan_status
                 """,
                 (
                     job.id,
@@ -249,6 +257,8 @@ class DownloadQueue:
                     job.elapsed_seconds,
                     job.expected_sha256,
                     (1 if job.sha256_verified else 0) if job.sha256_verified is not None else None,
+                    job.quality,
+                    job.scan_status,
                 ),
             )
             conn.commit()
@@ -539,12 +549,24 @@ class DownloadQueue:
                     self._save_job(job)
 
                 t0 = time.perf_counter()
+                hls_bytes_tick = 0
+                hls_last = time.monotonic()
 
                 def on_stream_seg(done: int, total: int) -> None:
                     job.downloaded_bytes = done
                     job.total_bytes = total
                     if self.on_update:
                         self.on_update(job)
+
+                def on_stream_bytes(num: int) -> None:
+                    nonlocal hls_bytes_tick, hls_last
+                    hls_bytes_tick += num
+                    now = time.monotonic()
+                    dt = now - hls_last
+                    if dt >= 0.4:
+                        job.speed_bps = hls_bytes_tick / dt
+                        hls_bytes_tick = 0
+                        hls_last = now
 
                 out_p = await download_stream(
                     url=job.url,
@@ -553,6 +575,7 @@ class DownloadQueue:
                     headers=job.headers,
                     quality=job.quality,
                     on_segment_done=on_stream_seg,
+                    on_bytes=on_stream_bytes,
                 )
                 job.output_path = str(out_p)
                 job.filename = out_p.name

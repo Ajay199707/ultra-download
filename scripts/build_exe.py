@@ -25,6 +25,7 @@ def main() -> int:
         "--windowed",
         "--noconfirm",
         "--clean",
+        "--noupx",
         "--paths",
         str(root / "src"),
         "--collect-all",
