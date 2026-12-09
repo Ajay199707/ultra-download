@@ -378,6 +378,24 @@ class Phase6FeaturesTests(unittest.TestCase):
         st, _ = asyncio.run(scan_with_defender(Path("notes.txt")))
         self.assertEqual(st, "skipped")
 
+    def test_sidecar_sha256_and_global_speed_limit(self) -> None:
+        from pydm.checksum import parse_sha256_text
+        from pydm.queue import DownloadQueue
+
+        digest = "a" * 64
+        digest2 = "b" * 64
+        sums = f"{digest}  other.zip\n{digest2}  target.iso\n"
+        self.assertEqual(parse_sha256_text(sums, "target.iso"), digest2)
+        self.assertEqual(parse_sha256_text(digest), digest)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            q = DownloadQueue(db_path=Path(tmp) / "q.db", download_dir=Path(tmp))
+            job = q.add_job("https://example.com/a.bin", max_speed_bps=5_000_000, auto_start=False)
+            q.set_global_speed_limit(1_000_000)
+            self.assertEqual(q._effective_speed_bps(job), 1_000_000)
+            q.set_global_speed_limit(None)
+            self.assertEqual(q._effective_speed_bps(job), 5_000_000)
+
 
 if __name__ == "__main__":
     unittest.main()

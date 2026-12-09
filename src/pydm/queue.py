@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .categories import categorize_filename, safe_extract_zip
+from .checksum import fetch_sidecar_sha256
 from .config import is_within_schedule
 from .engine import DownloadPaused, download_file, sanitize_filename
 from .gdrive import is_gdrive_url, resolve_gdrive_download
@@ -113,6 +114,8 @@ class DownloadQueue:
         auto_categorize: bool = False,
         auto_extract_archives: bool = False,
         auto_defender_scan: bool = False,
+        auto_sha256_sidecar: bool = True,
+        global_speed_bps: Optional[int] = None,
         site_profiles: Optional[dict[str, dict[str, str]]] = None,
         on_update: Optional[Callable[[DownloadJob], None]] = None,
     ) -> None:
@@ -130,6 +133,8 @@ class DownloadQueue:
         self.auto_categorize = auto_categorize
         self.auto_extract_archives = auto_extract_archives
         self.auto_defender_scan = auto_defender_scan
+        self.auto_sha256_sidecar = auto_sha256_sidecar
+        self.global_speed_bps = global_speed_bps
         self.site_profiles: dict[str, dict[str, str]] = dict(site_profiles or {})
         self.on_update = on_update
 
@@ -331,14 +336,21 @@ class DownloadQueue:
         return sum(1 for t in self._tasks.values() if not t.done())
 
     def _effective_speed_bps(self, job: DownloadJob) -> Optional[int]:
-        """Compute active rate limit considering per-job cap and Day/Night bandwidth schedule."""
+        """Compute active rate limit considering per-job cap, global cap, and Day/Night schedule."""
         sched_bps: Optional[int] = None
         if self.scheduler_enabled and self.scheduler_mode == "bandwidth_profile":
             if not is_within_schedule(self.schedule_start, self.schedule_end):
                 sched_bps = self.day_speed_bps
-        if job.max_speed_bps and sched_bps:
-            return min(job.max_speed_bps, sched_bps)
-        return job.max_speed_bps or sched_bps
+        caps = [c for c in (job.max_speed_bps, sched_bps, self.global_speed_bps) if c and c > 0]
+        return min(caps) if caps else None
+
+    def set_global_speed_limit(self, bps: Optional[int]) -> None:
+        """Update global live speed cap and immediately apply to active downloads."""
+        self.global_speed_bps = bps if (bps and bps > 0) else None
+        for jid, limiter in list(self._active_limiters.items()):
+            job = self._jobs.get(jid)
+            if job:
+                limiter.set_rate(self._effective_speed_bps(job))
 
     def apply_schedule_tick(self) -> None:
         """Apply schedule window: pause/resume in pause_outside mode or throttle in bandwidth_profile mode."""
@@ -346,7 +358,7 @@ class DownloadQueue:
             for jid, limiter in list(self._active_limiters.items()):
                 job = self._jobs.get(jid)
                 if job:
-                    limiter.set_rate(job.max_speed_bps)
+                    limiter.set_rate(self._effective_speed_bps(job))
             return
 
         if self.scheduler_mode == "bandwidth_profile":
@@ -552,6 +564,13 @@ class DownloadQueue:
                 job.speed_bps = 0.0
                 self._save_job(job)
                 return
+
+            if not cfg.expected_sha256 and self.auto_sha256_sidecar and not is_social_video_url(job.url) and not is_torrent_url(job.url) and not is_stream_url(job.url):
+                sidecar_sha = await fetch_sidecar_sha256(job.url, job.filename, headers=job.headers, proxy_url=self.proxy_url)
+                if sidecar_sha:
+                    job.expected_sha256 = sidecar_sha
+                    cfg.expected_sha256 = sidecar_sha
+                    self._save_job(job)
 
             res = await download_file(
                 url=job.url,

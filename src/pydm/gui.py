@@ -29,8 +29,15 @@ from .profiles import parse_cookies_txt
 from .queue import DownloadJob, DownloadQueue
 from .ratelimit import parse_speed_limit
 from .server import serve_daemon
+from .telegram_bot import poll_telegram_links, send_telegram_message
 from .torrent import is_torrent_url, parse_torrent_bytes
-from .updater import UpdateInfo, check_for_updates
+from .updater import UpdateInfo, check_for_updates, download_and_apply_update
+from .winreg_helper import (
+    is_magnet_handler_registered,
+    is_startup_enabled,
+    register_magnet_handler,
+    set_startup_enabled,
+)
 
 
 def _fmt_bytes(num: Optional[int | float]) -> str:
@@ -463,6 +470,7 @@ class PyDMApp:
             auto_categorize=self.settings.auto_categorize,
             auto_extract_archives=self.settings.auto_extract_archives,
             auto_defender_scan=self.settings.auto_defender_scan,
+            auto_sha256_sidecar=self.settings.auto_sha256_sidecar,
             site_profiles=self.settings.site_profiles,
         )
         self._bg_thread = threading.Thread(target=self._run_async_loop, daemon=True)
@@ -482,11 +490,13 @@ class PyDMApp:
         }
         self._tray_icon = None
         self._tray_hint_shown = False
+        self._telegram_offset = 0
 
         self._build_ui()
         self._start_tray()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self.root.after(2500, self._check_updates_silently)
+        self.root.after(6000, self._poll_telegram)
         self._refresh_ui()
 
     def _run_async_loop(self) -> None:
@@ -641,7 +651,23 @@ class PyDMApp:
         self.summary_lbl.pack(anchor="w")
 
         self.graph_canvas = tk.Canvas(header, height=40, bg="#131b2e", highlightthickness=0)
-        self.graph_canvas.grid(row=0, column=1, sticky="ew", padx=(8, 14), pady=10)
+        self.graph_canvas.grid(row=0, column=1, sticky="ew", padx=(8, 8), pady=10)
+
+        speed_ctrl = ctk.CTkFrame(header, fg_color="transparent")
+        speed_ctrl.grid(row=0, column=2, padx=(0, 12), pady=10, sticky="e")
+        ctk.CTkLabel(speed_ctrl, text="Speed Cap", font=ctk.CTkFont(size=10), text_color=("#64748b", "#94a3b8")).pack(
+            anchor="w"
+        )
+        self._global_speed_var = ctk.StringVar(value="Unlimited")
+        ctk.CTkOptionMenu(
+            speed_ctrl,
+            values=["Unlimited", "500K", "2M", "5M", "10M", "25M"],
+            variable=self._global_speed_var,
+            width=96,
+            height=24,
+            font=ctk.CTkFont(size=11),
+            command=self._on_global_speed_change,
+        ).pack()
 
         # Search Bar
         search_row = ctk.CTkFrame(main, fg_color="transparent")
@@ -681,6 +707,10 @@ class PyDMApp:
     def _on_clipboard_toggle(self) -> None:
         self.settings.watch_clipboard = bool(self._watch_clipboard.get())
         save_settings(self.settings)
+
+    def _on_global_speed_change(self, choice: str) -> None:
+        bps = None if choice == "Unlimited" else parse_speed_limit(choice)
+        self.loop.call_soon_threadsafe(lambda: self.queue.set_global_speed_limit(bps))
 
     def _toggle_theme(self) -> None:
         current = ctk.get_appearance_mode()
@@ -1139,7 +1169,7 @@ class PyDMApp:
     def _open_settings_dialog(self) -> None:
         dlg = ctk.CTkToplevel(self.root)
         dlg.title("UltraGet Settings")
-        dlg.geometry("540x560")
+        dlg.geometry("540x635")
         dlg.transient(self.root)
         dlg.grab_set()
         dlg.grid_columnconfigure(1, weight=1)
@@ -1187,13 +1217,25 @@ class PyDMApp:
             row=7, column=0, columnspan=3, padx=16, pady=4, sticky="w"
         )
 
+        sha_sidecar_var = ctk.BooleanVar(value=self.settings.auto_sha256_sidecar)
+        ctk.CTkSwitch(dlg, text="Auto-verify .sha256 / SHA256SUMS sidecar files", variable=sha_sidecar_var).grid(
+            row=8, column=0, columnspan=3, padx=16, pady=4, sticky="w"
+        )
+
+        win_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        win_row.grid(row=9, column=0, columnspan=3, padx=16, pady=4, sticky="w")
+        startup_var = ctk.BooleanVar(value=is_startup_enabled())
+        ctk.CTkSwitch(win_row, text="Start with Windows", variable=startup_var).pack(side="left", padx=(0, 14))
+        magnet_var = ctk.BooleanVar(value=is_magnet_handler_registered())
+        ctk.CTkSwitch(win_row, text="Handle magnet: links", variable=magnet_var).pack(side="left")
+
         sched_var = ctk.BooleanVar(value=self.settings.scheduler_enabled)
         ctk.CTkSwitch(dlg, text="Enable Download Scheduler (HH:MM)", variable=sched_var).grid(
-            row=8, column=0, columnspan=3, padx=16, pady=(8, 4), sticky="w"
+            row=10, column=0, columnspan=3, padx=16, pady=(8, 4), sticky="w"
         )
 
         sched_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        sched_row.grid(row=9, column=0, columnspan=3, padx=16, pady=4, sticky="w")
+        sched_row.grid(row=11, column=0, columnspan=3, padx=16, pady=4, sticky="w")
         ctk.CTkLabel(sched_row, text="Fast Start:").pack(side="left")
         start_var = ctk.StringVar(value=self.settings.schedule_start)
         ctk.CTkEntry(sched_row, textvariable=start_var, width=68).pack(side="left", padx=(6, 12))
@@ -1202,7 +1244,7 @@ class PyDMApp:
         ctk.CTkEntry(sched_row, textvariable=end_var, width=68).pack(side="left", padx=(6, 12))
 
         mode_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        mode_row.grid(row=10, column=0, columnspan=3, padx=16, pady=4, sticky="w")
+        mode_row.grid(row=12, column=0, columnspan=3, padx=16, pady=4, sticky="w")
         ctk.CTkLabel(mode_row, text="Outside Window:").pack(side="left")
         mode_var = ctk.StringVar(value=self.settings.scheduler_mode or "pause_outside")
         ctk.CTkOptionMenu(mode_row, values=["pause_outside", "bandwidth_profile"], variable=mode_var, width=155).pack(
@@ -1213,7 +1255,7 @@ class PyDMApp:
         ctk.CTkEntry(mode_row, textvariable=day_spd_var, width=70).pack(side="left", padx=(6, 0))
 
         extra_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        extra_row.grid(row=11, column=0, columnspan=3, padx=16, pady=(10, 4), sticky="ew")
+        extra_row.grid(row=13, column=0, columnspan=3, padx=16, pady=(10, 4), sticky="ew")
         ctk.CTkButton(
             extra_row,
             text="Site Profiles / cookies.txt",
@@ -1223,7 +1265,15 @@ class PyDMApp:
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
             extra_row,
-            text="Browser Extension Folder",
+            text="Telegram Bot",
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=lambda: self._open_telegram_dialog(dlg),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            extra_row,
+            text="Extension",
+            width=85,
             fg_color=("#e2e8f0", "#1e293b"),
             text_color=("#0f172a", "#e2e8f0"),
             command=lambda: _open_path(Path(__file__).resolve().parents[2] / "extension"),
@@ -1249,6 +1299,7 @@ class PyDMApp:
             self.settings.auto_categorize = bool(cat_var.get())
             self.settings.auto_extract_archives = bool(ext_var.get())
             self.settings.auto_defender_scan = bool(scan_var.get())
+            self.settings.auto_sha256_sidecar = bool(sha_sidecar_var.get())
             self.settings.scheduler_enabled = bool(sched_var.get())
             self.settings.scheduler_mode = mode_var.get().strip()
             self.settings.schedule_start = start_var.get().strip()
@@ -1256,12 +1307,16 @@ class PyDMApp:
             self.settings.day_speed_limit = day_spd_var.get().strip()
             save_settings(self.settings)
 
+            set_startup_enabled(bool(startup_var.get()))
+            register_magnet_handler(bool(magnet_var.get()))
+
             self.queue.download_dir = self.settings.resolved_download_dir()
             self.queue.max_concurrent = conc
             self.queue.proxy_url = self.settings.proxy_url or None
             self.queue.auto_categorize = self.settings.auto_categorize
             self.queue.auto_extract_archives = self.settings.auto_extract_archives
             self.queue.auto_defender_scan = self.settings.auto_defender_scan
+            self.queue.auto_sha256_sidecar = self.settings.auto_sha256_sidecar
             self.queue.scheduler_enabled = self.settings.scheduler_enabled
             self.queue.scheduler_mode = self.settings.scheduler_mode
             self.queue.schedule_start = self.settings.schedule_start
@@ -1271,7 +1326,7 @@ class PyDMApp:
             dlg.destroy()
 
         btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
-        btn_row.grid(row=12, column=0, columnspan=3, padx=16, pady=(14, 12), sticky="ew")
+        btn_row.grid(row=14, column=0, columnspan=3, padx=16, pady=(14, 12), sticky="ew")
         ctk.CTkButton(
             btn_row,
             text="Check for Updates",
@@ -1382,8 +1437,90 @@ class PyDMApp:
 
         asyncio.run_coroutine_threadsafe(_check(), self.loop)
 
+    def _open_telegram_dialog(self, parent) -> None:
+        dlg = ctk.CTkToplevel(parent)
+        dlg.title("Telegram Bot Remote")
+        dlg.geometry("460x240")
+        dlg.transient(parent)
+        dlg.grab_set()
+        dlg.grid_columnconfigure(1, weight=1)
+
+        en_var = ctk.BooleanVar(value=self.settings.telegram_enabled)
+        ctk.CTkSwitch(dlg, text="Enable Telegram Notifications & Remote Links", variable=en_var).grid(
+            row=0, column=0, columnspan=2, padx=14, pady=(14, 8), sticky="w"
+        )
+        ctk.CTkLabel(dlg, text="Bot Token:").grid(row=1, column=0, padx=14, pady=6, sticky="w")
+        tok_var = ctk.StringVar(value=self.settings.telegram_bot_token)
+        ctk.CTkEntry(dlg, textvariable=tok_var, show="*").grid(row=1, column=1, padx=(0, 14), pady=6, sticky="ew")
+
+        ctk.CTkLabel(dlg, text="Chat ID:").grid(row=2, column=0, padx=14, pady=6, sticky="w")
+        cid_var = ctk.StringVar(value=self.settings.telegram_chat_id)
+        ctk.CTkEntry(dlg, textvariable=cid_var).grid(row=2, column=1, padx=(0, 14), pady=6, sticky="ew")
+
+        def save_tg() -> None:
+            self.settings.telegram_enabled = bool(en_var.get())
+            self.settings.telegram_bot_token = tok_var.get().strip()
+            self.settings.telegram_chat_id = cid_var.get().strip()
+            save_settings(self.settings)
+            if self.settings.telegram_enabled:
+                asyncio.run_coroutine_threadsafe(
+                    send_telegram_message(
+                        self.settings.telegram_bot_token,
+                        self.settings.telegram_chat_id,
+                        "UltraGet connected!",
+                        proxy_url=self.settings.proxy_url or None,
+                    ),
+                    self.loop,
+                )
+            dlg.destroy()
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=3, column=0, columnspan=2, padx=14, pady=(18, 12), sticky="e")
+        ctk.CTkButton(btn_row, text="Cancel", fg_color="transparent", border_width=1, command=dlg.destroy).pack(
+            side="left", padx=(0, 8)
+        )
+        ctk.CTkButton(btn_row, text="Save", command=save_tg).pack(side="left")
+
+    def _poll_telegram(self) -> None:
+        if self.settings.telegram_enabled and self.settings.telegram_bot_token and self.settings.telegram_chat_id:
+            async def _poll() -> None:
+                self._telegram_offset, links = await poll_telegram_links(
+                    self.settings.telegram_bot_token,
+                    self.settings.telegram_chat_id,
+                    offset=self._telegram_offset,
+                    proxy_url=self.settings.proxy_url or None,
+                )
+                for link in links:
+                    job = self.queue.add_job(url=link, connections=self.settings.default_connections)
+                    await send_telegram_message(
+                        self.settings.telegram_bot_token,
+                        self.settings.telegram_chat_id,
+                        f"Queued: {job.filename}",
+                        proxy_url=self.settings.proxy_url or None,
+                    )
+
+            asyncio.run_coroutine_threadsafe(_poll(), self.loop)
+        self.root.after(8000, self._poll_telegram)
+
     def _prompt_update(self, info: UpdateInfo, parent=None) -> None:
-        if messagebox.askyesno(
+        if getattr(sys, "frozen", False) and info.exe_url:
+            if messagebox.askyesno(
+                "Update Available",
+                f"UltraGet {info.latest_version} is available.\nDownload, install, and relaunch automatically?",
+                parent=parent or self.root,
+            ):
+                async def _apply() -> None:
+                    try:
+                        await download_and_apply_update(info.exe_url, proxy_url=self.settings.proxy_url or None)
+                        self.root.after(0, self._quit_app)
+                    except Exception as exc:
+                        self.root.after(
+                            0,
+                            lambda: messagebox.showerror("Self-Update Failed", str(exc), parent=parent or self.root),
+                        )
+
+                asyncio.run_coroutine_threadsafe(_apply(), self.loop)
+        elif messagebox.askyesno(
             "Update Available",
             f"UltraGet {info.latest_version} is available on GitHub.\nOpen the download page?",
             parent=parent or self.root,
@@ -1478,6 +1615,16 @@ class PyDMApp:
             if j.status == "completed" and j.id not in self._notified_completed:
                 self._notified_completed.add(j.id)
                 self._notify(f"Completed: {j.filename}")
+                if self.settings.telegram_enabled and self.settings.telegram_bot_token and self.settings.telegram_chat_id:
+                    asyncio.run_coroutine_threadsafe(
+                        send_telegram_message(
+                            self.settings.telegram_bot_token,
+                            self.settings.telegram_chat_id,
+                            f"Completed: {j.filename}",
+                            proxy_url=self.settings.proxy_url or None,
+                        ),
+                        self.loop,
+                    )
 
         # Auto-action (Sleep / Shut Down) when active queue finishes
         active_now = sum(1 for j in jobs if j.status in ("downloading", "queued", "merging"))
@@ -1517,8 +1664,16 @@ class PyDMApp:
 
 
 def main() -> int:
+    args = sys.argv[1:]
+    minimized = "--minimized" in args
+    url_arg = next((a for a in args if a != "--minimized" and (a.startswith(("http://", "https://", "magnet:?")) or is_torrent_url(a))), None)
+
     root = ctk.CTk()
-    PyDMApp(root)
+    app = PyDMApp(root)
+    if minimized:
+        root.after(150, root.withdraw)
+    if url_arg:
+        root.after(400, lambda u=url_arg: app._open_add_dialog(prefill_url=u))
     root.mainloop()
     return 0
 

@@ -32,6 +32,10 @@ class AppSettings:
     auto_categorize: bool = False
     auto_extract_archives: bool = False
     auto_defender_scan: bool = False
+    auto_sha256_sidecar: bool = True
+    telegram_enabled: bool = False
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
     site_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def resolved_download_dir(self) -> Path:

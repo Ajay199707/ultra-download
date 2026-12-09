@@ -1,4 +1,5 @@
 const DAEMON_BASE = "http://127.0.0.1:9090";
+const tabMediaMap = new Map();
 
 async function isDaemonOnline() {
   try {
@@ -19,7 +20,7 @@ async function getCookieHeader(url) {
   }
 }
 
-async function sendToUltraGet({ url, filename, referrer }) {
+async function sendToUltraGet({ url, filename, referrer, quality }) {
   const cookieHeader = await getCookieHeader(url);
   const headers = {
     "User-Agent": navigator.userAgent,
@@ -33,6 +34,7 @@ async function sendToUltraGet({ url, filename, referrer }) {
     body: JSON.stringify({
       url,
       filename: filename || undefined,
+      quality: quality || "best",
       headers,
     }),
   });
@@ -41,6 +43,26 @@ async function sendToUltraGet({ url, filename, referrer }) {
   }
   return res.json();
 }
+
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    const lower = details.url.split("?")[0].toLowerCase();
+    if (lower.endsWith(".m3u8") || lower.endsWith(".mpd") || lower.endsWith(".mp4")) {
+      const list = tabMediaMap.get(details.tabId) || [];
+      if (!list.includes(details.url)) {
+        list.unshift(details.url);
+        if (list.length > 5) list.pop();
+        tabMediaMap.set(details.tabId, list);
+      }
+    }
+  },
+  { urls: ["<all_urls>"] }
+);
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  tabMediaMap.delete(tabId);
+});
 
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   (async () => {
@@ -78,5 +100,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .then((job) => sendResponse({ ok: true, job }))
       .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
+  }
+  if (msg?.type === "GET_TAB_MEDIA") {
+    sendResponse({ urls: tabMediaMap.get(msg.tabId) || [] });
+    return false;
   }
 });

@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
   "name": "UltraGet Download Catcher",
-  "version": "0.1.9",
-  "description": "Intercept browser downloads with live cookies & headers and send them to UltraGet.",
+  "version": "0.2.1",
+  "description": "Intercept browser downloads and sniff streaming media (.m3u8/.mpd/YouTube) for UltraGet.",
   "permissions": [
     "downloads",
     "cookies",
     "storage",
-    "activeTab"
+    "activeTab",
+    "tabs",
+    "webRequest"
   ],
   "host_permissions": [
     "http://127.0.0.1:9090/*",
