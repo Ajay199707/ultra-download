@@ -25,13 +25,15 @@ except Exception:  # pragma: no cover
 
 from .config import AppSettings, is_within_schedule, load_settings, save_settings
 from .kaggle import load_kaggle_credentials, parse_kaggle_dataset_url, save_kaggle_credentials
+from .media import ensure_ffmpeg, find_ffmpeg
 from .profiles import parse_cookies_txt
 from .queue import DownloadJob, DownloadQueue
 from .ratelimit import parse_speed_limit
 from .server import serve_daemon
 from .telegram_bot import poll_telegram_links, send_telegram_message
-from .torrent import is_torrent_url, parse_torrent_bytes
+from .torrent import ensure_aria2c, find_aria2c, is_torrent_url, parse_torrent_bytes
 from .updater import UpdateInfo, check_for_updates, download_and_apply_update
+from .video import ensure_ytdlp, find_ytdlp
 from .winreg_helper import (
     is_magnet_handler_registered,
     is_startup_enabled,
@@ -135,6 +137,13 @@ class _DownloadCard(ctk.CTkFrame):
             anchor="w",
         )
         self.title_lbl.grid(row=0, column=0, sticky="w")
+
+        self._ctx_menu = tk.Menu(self, tearoff=0)
+        self._ctx_menu.add_command(label="Copy URL", command=self._copy_url)
+        self._ctx_menu.add_command(label="Re-check SHA-256", command=self._recheck_sha256)
+        self._ctx_menu.add_command(label="Open Folder", command=self._open_folder)
+        for w in (self, self.title_lbl):
+            w.bind("<Button-3>", self._show_ctx_menu)
 
         self.status_badge = ctk.CTkLabel(
             top,
@@ -251,6 +260,36 @@ class _DownloadCard(ctk.CTkFrame):
         self.segments_panel = ctk.CTkFrame(self, fg_color=("#f8fafc", "#0d1321"), corner_radius=8)
 
         self.update_from_job(job)
+
+    def _show_ctx_menu(self, event) -> None:
+        try:
+            self._ctx_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._ctx_menu.grab_release()
+
+    def _copy_url(self) -> None:
+        job = self.app.queue.get_job(self.job_id)
+        if not job:
+            return
+        self.app.root.clipboard_clear()
+        self.app.root.clipboard_append(job.url)
+
+    def _open_folder(self) -> None:
+        job = self.app.queue.get_job(self.job_id)
+        if job:
+            _open_path(Path(job.output_path), select_in_folder=True)
+
+    def _recheck_sha256(self) -> None:
+        try:
+            digest, matches = self.app.queue.verify_job_sha256(self.job_id)
+            if matches is True:
+                messagebox.showinfo("SHA-256 Verified", f"Matches expected hash:\n{digest}", parent=self.app.root)
+            elif matches is False:
+                messagebox.showerror("SHA-256 Mismatch", f"Actual hash:\n{digest}", parent=self.app.root)
+            else:
+                messagebox.showinfo("SHA-256 Computed", f"SHA-256:\n{digest}", parent=self.app.root)
+        except Exception as exc:
+            messagebox.showerror("SHA-256 Error", str(exc), parent=self.app.root)
 
     def _toggle_segments(self) -> None:
         self._segments_expanded = not self._segments_expanded
@@ -429,10 +468,10 @@ def _asset_path(name: str) -> Path:
 class PyDMApp:
     """Modern CustomTkinter desktop application for UltraGet."""
 
-    def __init__(self, root: ctk.CTk, port: int = 9090) -> None:
+    def __init__(self, root: ctk.CTk, port: Optional[int] = None) -> None:
         self.root = root
-        self.port = port
         self.settings: AppSettings = load_settings()
+        self.port = port or self.settings.daemon_port or 9090
         ctk.set_appearance_mode(self.settings.appearance_mode or "dark")
         ctk.set_default_color_theme("blue")
 
@@ -669,7 +708,7 @@ class PyDMApp:
             command=self._on_global_speed_change,
         ).pack()
 
-        # Search Bar
+        # Search Bar + Bulk Actions
         search_row = ctk.CTkFrame(main, fg_color="transparent")
         search_row.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 6))
         search_row.grid_columnconfigure(0, weight=1)
@@ -679,7 +718,37 @@ class PyDMApp:
             placeholder_text="Search downloads by name, URL, or status...",
             height=28,
             corner_radius=8,
-        ).grid(row=0, column=0, sticky="ew")
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        ctk.CTkButton(
+            search_row,
+            text="Pause All",
+            width=72,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#cbd5e1"),
+            command=lambda: self.loop.call_soon_threadsafe(self.queue.pause_all),
+        ).grid(row=0, column=1, padx=(0, 4))
+        ctk.CTkButton(
+            search_row,
+            text="Resume All",
+            width=80,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#cbd5e1"),
+            command=lambda: self.loop.call_soon_threadsafe(self.queue.resume_all),
+        ).grid(row=0, column=2, padx=(0, 4))
+        ctk.CTkButton(
+            search_row,
+            text="Clear Done",
+            width=76,
+            height=26,
+            font=ctk.CTkFont(size=11),
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#cbd5e1"),
+            command=lambda: self.loop.call_soon_threadsafe(self.queue.clear_completed),
+        ).grid(row=0, column=3)
 
         # Scrollable Downloads List
         self.scroll_frame = ctk.CTkScrollableFrame(main, fg_color="transparent")
@@ -1189,9 +1258,14 @@ class PyDMApp:
         conns_var = ctk.StringVar(value=str(self.settings.default_connections))
         ctk.CTkEntry(dlg, textvariable=conns_var, width=80).grid(row=1, column=1, pady=5, sticky="w")
 
-        ctk.CTkLabel(dlg, text="Max Concurrent Jobs:").grid(row=2, column=0, padx=16, pady=5, sticky="w")
+        ctk.CTkLabel(dlg, text="Max Concurrent / Port:").grid(row=2, column=0, padx=16, pady=5, sticky="w")
+        conc_port_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        conc_port_row.grid(row=2, column=1, columnspan=2, pady=5, sticky="w")
         conc_var = ctk.StringVar(value=str(self.settings.max_concurrent))
-        ctk.CTkEntry(dlg, textvariable=conc_var, width=80).grid(row=2, column=1, pady=5, sticky="w")
+        ctk.CTkEntry(conc_port_row, textvariable=conc_var, width=60).pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(conc_port_row, text="Daemon Port:").pack(side="left", padx=(0, 6))
+        port_var = ctk.StringVar(value=str(self.settings.daemon_port))
+        ctk.CTkEntry(conc_port_row, textvariable=port_var, width=70).pack(side="left")
 
         ctk.CTkLabel(dlg, text="Default Max Speed:").grid(row=3, column=0, padx=16, pady=5, sticky="w")
         spd_var = ctk.StringVar(value=self.settings.default_max_speed)
@@ -1274,16 +1348,46 @@ class PyDMApp:
         ctk.CTkButton(
             extra_row,
             text="Extension",
-            width=85,
+            width=80,
             fg_color=("#e2e8f0", "#1e293b"),
             text_color=("#0f172a", "#e2e8f0"),
             command=lambda: _open_path(Path(__file__).resolve().parents[2] / "extension"),
+        ).pack(side="left", padx=(0, 8))
+
+        def install_helpers() -> None:
+            async def _install() -> None:
+                errs = []
+                for name, fn in (("ffmpeg", ensure_ffmpeg), ("aria2c", ensure_aria2c), ("yt-dlp", ensure_ytdlp)):
+                    try:
+                        await fn()
+                    except Exception as exc:
+                        errs.append(f"{name}: {exc}")
+                self.root.after(
+                    0,
+                    lambda: (
+                        messagebox.showerror("Helper Install", "\n".join(errs), parent=dlg)
+                        if errs
+                        else messagebox.showinfo("Helpers Ready", "ffmpeg, aria2c, and yt-dlp are installed!", parent=dlg)
+                    ),
+                )
+
+            asyncio.run_coroutine_threadsafe(_install(), self.loop)
+
+        helpers_ok = sum(1 for x in (find_ffmpeg(), find_aria2c(), find_ytdlp()) if x)
+        ctk.CTkButton(
+            extra_row,
+            text=f"Helpers ({helpers_ok}/3)",
+            width=95,
+            fg_color=("#e2e8f0", "#1e293b"),
+            text_color=("#0f172a", "#e2e8f0"),
+            command=install_helpers,
         ).pack(side="left")
 
         def save_all() -> None:
             try:
                 conns = max(1, min(16, int(conns_var.get().strip() or "8")))
                 conc = max(1, min(10, int(conc_var.get().strip() or "3")))
+                dport = max(1024, min(65535, int(port_var.get().strip() or "9090")))
                 parse_speed_limit(spd_var.get().strip() or None)
                 day_bps = parse_speed_limit(day_spd_var.get().strip() or None)
                 if sched_var.get():
@@ -1295,6 +1399,7 @@ class PyDMApp:
             self.settings.download_dir = dir_var.get().strip()
             self.settings.default_connections = conns
             self.settings.max_concurrent = conc
+            self.settings.daemon_port = dport
             self.settings.default_max_speed = spd_var.get().strip()
             self.settings.proxy_url = proxy_var.get().strip()
             self.settings.auto_categorize = bool(cat_var.get())

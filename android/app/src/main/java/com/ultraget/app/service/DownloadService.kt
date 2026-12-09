@@ -9,6 +9,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.ultraget.app.engine.GDriveResolver
 import com.ultraget.app.engine.KaggleResolver
 import com.ultraget.app.engine.SegmentedDownloader
 import com.ultraget.app.engine.SiteProfileStore
@@ -86,6 +87,10 @@ class DownloadService : Service() {
                 targetUrl = resolved.first
                 name = resolved.second
                 headers = headers + resolved.third
+            }
+        } else {
+            GDriveResolver.resolveDirectUrl(targetUrl)?.let { direct ->
+                targetUrl = direct
             }
         }
 

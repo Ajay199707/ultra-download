@@ -23,6 +23,7 @@ class AppSettings:
     default_connections: int = 8
     default_max_speed: str = ""
     max_concurrent: int = 3
+    daemon_port: int = 9090
     proxy_url: str = ""
     scheduler_enabled: bool = False
     scheduler_mode: str = "pause_outside"  # pause_outside | bandwidth_profile

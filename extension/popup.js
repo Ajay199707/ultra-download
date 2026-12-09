@@ -59,6 +59,37 @@ document.addEventListener("DOMContentLoaded", async () => {
     sendUrl(tab.url, qualitySelect.value, statusText, tab.url);
   });
 
+  const grabAllLinksBtn = document.getElementById("grabAllLinksBtn");
+  grabAllLinksBtn.addEventListener("click", async () => {
+    if (!tab?.id) return;
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const exts = [".zip", ".7z", ".rar", ".tar", ".gz", ".iso", ".exe", ".msi", ".pdf", ".mp4", ".mkv", ".mp3", ".torrent"];
+          const urls = new Set();
+          document.querySelectorAll("a[href]").forEach((a) => {
+            const href = a.href || "";
+            const low = href.split("?")[0].toLowerCase();
+            if (href.startsWith("magnet:?") || exts.some((e) => low.endsWith(e))) {
+              urls.add(href);
+            }
+          });
+          return Array.from(urls);
+        },
+      });
+      const found = results?.[0]?.result || [];
+      if (found.length === 0) {
+        statusText.textContent = "No downloadable links found on this page.";
+        return;
+      }
+      found.forEach((u) => sendUrl(u, qualitySelect.value, statusText, tab.url || ""));
+      statusText.textContent = `Sent ${found.length} links to UltraGet.`;
+    } catch (err) {
+      statusText.textContent = `Scan failed: ${err}`;
+    }
+  });
+
   if (tab?.id != null) {
     chrome.runtime.sendMessage({ type: "GET_TAB_MEDIA", tabId: tab.id }, (resp) => {
       const urls = resp?.urls || [];

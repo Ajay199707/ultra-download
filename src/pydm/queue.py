@@ -169,7 +169,8 @@ class DownloadQueue:
                     expected_sha256 TEXT,
                     sha256_verified INTEGER,
                     quality TEXT NOT NULL DEFAULT 'best',
-                    scan_status TEXT
+                    scan_status TEXT,
+                    selected_files_json TEXT
                 )
                 """
             )
@@ -179,6 +180,7 @@ class DownloadQueue:
                 "ALTER TABLE jobs ADD COLUMN sha256_verified INTEGER",
                 "ALTER TABLE jobs ADD COLUMN quality TEXT NOT NULL DEFAULT 'best'",
                 "ALTER TABLE jobs ADD COLUMN scan_status TEXT",
+                "ALTER TABLE jobs ADD COLUMN selected_files_json TEXT",
             ):
                 try:
                     conn.execute(col_sql)
@@ -191,7 +193,7 @@ class DownloadQueue:
             rows = conn.execute(
                 "SELECT id, url, output_path, filename, status, total_bytes, downloaded_bytes, "
                 "connections, max_speed_bps, headers_json, error, created_at, elapsed_seconds, "
-                "expected_sha256, sha256_verified, quality, scan_status "
+                "expected_sha256, sha256_verified, quality, scan_status, selected_files_json "
                 "FROM jobs ORDER BY created_at DESC"
             ).fetchall()
         for r in rows:
@@ -214,6 +216,7 @@ class DownloadQueue:
                 sha256_verified=(bool(r[14]) if r[14] is not None else None),
                 quality=(r[15] or "best"),
                 scan_status=r[16],
+                selected_files=(json.loads(r[17]) if r[17] else None),
             )
 
     def _save_job(self, job: DownloadJob) -> None:
@@ -222,8 +225,9 @@ class DownloadQueue:
                 """
                 INSERT INTO jobs (id, url, output_path, filename, status, total_bytes, downloaded_bytes,
                                   connections, max_speed_bps, headers_json, error, created_at,
-                                  elapsed_seconds, expected_sha256, sha256_verified, quality, scan_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  elapsed_seconds, expected_sha256, sha256_verified, quality, scan_status,
+                                  selected_files_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     url=excluded.url,
                     output_path=excluded.output_path,
@@ -239,7 +243,8 @@ class DownloadQueue:
                     expected_sha256=excluded.expected_sha256,
                     sha256_verified=excluded.sha256_verified,
                     quality=excluded.quality,
-                    scan_status=excluded.scan_status
+                    scan_status=excluded.scan_status,
+                    selected_files_json=excluded.selected_files_json
                 """,
                 (
                     job.id,
@@ -259,6 +264,7 @@ class DownloadQueue:
                     (1 if job.sha256_verified else 0) if job.sha256_verified is not None else None,
                     job.quality,
                     job.scan_status,
+                    (json.dumps(job.selected_files) if job.selected_files is not None else None),
                 ),
             )
             conn.commit()
@@ -705,6 +711,41 @@ class DownloadQueue:
             if job.status in ("downloading", "queued") and self.pause_job(job.id):
                 count += 1
         return count
+
+    def resume_all(self) -> int:
+        count = 0
+        for job in list(self._jobs.values()):
+            if job.status in ("paused", "failed") and self.resume_job(job.id):
+                count += 1
+        return count
+
+    def clear_completed(self) -> int:
+        count = 0
+        for job in list(self._jobs.values()):
+            if job.status == "completed" and self.remove_job(job.id):
+                count += 1
+        return count
+
+    def verify_job_sha256(self, job_id: str) -> tuple[str, Optional[bool]]:
+        """Compute SHA-256 of a completed file on disk and compare with expected_sha256."""
+        import hashlib
+
+        job = self._jobs.get(job_id)
+        if not job:
+            raise ValueError("Job not found")
+        p = Path(job.output_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"File not found: {p}")
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                h.update(chunk)
+        digest = h.hexdigest().lower()
+        matches = (digest == job.expected_sha256.lower()) if job.expected_sha256 else None
+        if matches is not None:
+            job.sha256_verified = matches
+            self._save_job(job)
+        return digest, matches
 
     def remove_job(self, job_id: str) -> bool:
         job = self._jobs.pop(job_id, None)

@@ -402,7 +402,7 @@ class Phase6FeaturesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "q.db"
             q1 = DownloadQueue(db_path=db, download_dir=Path(tmp))
-            job = q1.add_job("https://example.com/vid.mp4", quality="720p", auto_start=False)
+            job = q1.add_job("https://example.com/vid.mp4", quality="720p", selected_files=[1, 3], auto_start=False)
             job.scan_status = "clean"
             q1._save_job(job)
 
@@ -412,6 +412,18 @@ class Phase6FeaturesTests(unittest.TestCase):
             assert loaded is not None
             self.assertEqual(loaded.quality, "720p")
             self.assertEqual(loaded.scan_status, "clean")
+            self.assertEqual(loaded.selected_files, [1, 3])
+
+            # Test verify_job_sha256 & clear_completed
+            out_file = Path(loaded.output_path)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(b"hello")
+            loaded.status = "completed"
+            q2._save_job(loaded)
+            digest, _ = q2.verify_job_sha256(loaded.id)
+            self.assertEqual(len(digest), 64)
+            self.assertEqual(q2.clear_completed(), 1)
+            self.assertIsNone(q2.get_job(loaded.id))
 
 
 if __name__ == "__main__":

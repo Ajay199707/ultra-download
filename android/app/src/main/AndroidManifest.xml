@@ -29,13 +29,14 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
 
-            <!-- Open http/https download links directly -->
+            <!-- Open http/https/magnet download links directly -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="http" />
                 <data android:scheme="https" />
+                <data android:scheme="magnet" />
             </intent-filter>
         </activity>
 
