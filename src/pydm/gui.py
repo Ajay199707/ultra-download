@@ -2071,9 +2071,16 @@ def _handle_native_host() -> int:
 
     cmd = [sys.executable, "--minimized"] if getattr(sys, "frozen", False) else [sys.executable, "-m", "pydm.gui", "--minimized"]
     flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    child_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"TCL_LIBRARY", "TK_LIBRARY", "TIX_LIBRARY", "_MEIPASS2"} and not k.startswith("_PYI_")
+    }
+    child_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     try:
         subprocess.Popen(
             cmd,
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
